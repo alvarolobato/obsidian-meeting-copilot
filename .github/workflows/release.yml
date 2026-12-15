@@ -30,7 +30,7 @@ permissions:
 jobs:
   release:
     # Apple Silicon runner: the system-recorder helper must be an arm64 binary.
-    runs-on: macos-14
+    runs-on: macos-15
     steps:
       # Resolve + validate the version before checkout so we can check out the
       # tagged commit on manual dispatch (this step reads only inputs/env).
