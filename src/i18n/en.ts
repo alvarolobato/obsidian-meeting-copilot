@@ -434,7 +434,7 @@ export const en = {
 		},
 		followZoomMute: {
 			name: "Follow Zoom mute",
-			desc: "While recording, when you're muted in the Zoom desktop app your microphone is recorded as silence, so side comments stay out of the transcript. Needs the Accessibility permission for Obsidian (System Settings → Privacy & Security → Accessibility). The mic icon in the ribbon shows the state while recording and lets you mute or unmute manually.",
+			desc: "While recording, when you're muted in the Zoom desktop app your microphone is recorded as silence, so side comments stay out of the transcript. Needs the Accessibility permission for Obsidian (System Settings → Privacy & Security → Accessibility). The mic icon in the ribbon shows the state while recording and lets you mute or unmute manually. Changes apply from the next recording.",
 		},
 		microphone: {
 			name: "Microphone",

@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+    classifyZoomMenuTitles,
     initialMicMuteState,
     isMicMuted,
     micControlCommand,
@@ -88,7 +89,35 @@ describe("micMute state", () => {
     });
 
     it("maps to the control-file commands", () => {
-        expect(micControlCommand(true)).toBe("muted");
-        expect(micControlCommand(false)).toBe("live");
+        const s = initialMicMuteState(true);
+        expect(micControlCommand(s)).toBe("auto");
+        // Following Zoom with no override stays "auto" — the helper applies it.
+        expect(micControlCommand(onZoomState(s, "muted"))).toBe("auto");
+        expect(micControlCommand(toggleMicMute(s))).toBe("muted");
+        expect(micControlCommand(toggleMicMute(onZoomState(s, "muted")))).toBe("live");
+    });
+});
+
+describe("classifyZoomMenuTitles", () => {
+    it("reads 'Unmute audio' as muted (the substring trap)", () => {
+        expect(classifyZoomMenuTitles(["Fullscreen", "Unmute audio", "Start video"])).toBe("muted");
+    });
+
+    it("reads 'Mute audio' as unmuted", () => {
+        expect(classifyZoomMenuTitles(["Mute audio", "Start video"])).toBe("unmuted");
+    });
+
+    it("is case-insensitive and trims", () => {
+        expect(classifyZoomMenuTitles(["  UNMUTE AUDIO "])).toBe("muted");
+    });
+
+    it("is unknown with neither or both items", () => {
+        expect(classifyZoomMenuTitles(["Record", "Invite..."])).toBe("unknown");
+        expect(classifyZoomMenuTitles([])).toBe("unknown");
+        expect(classifyZoomMenuTitles(["Mute audio", "Unmute audio"])).toBe("unknown");
+    });
+
+    it("doesn't match look-alikes", () => {
+        expect(classifyZoomMenuTitles(["Mute audio for all", "Unmute audio of participant"])).toBe("unknown");
     });
 });

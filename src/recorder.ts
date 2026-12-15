@@ -3,6 +3,7 @@ import * as path from "path";
 import * as fs from "fs";
 import * as os from "os";
 import type { RecordingFormat } from "./transcribe/sidecar";
+import type { MicControlCommand } from "./recordings/micMute";
 import { formatLogData } from "./util/logLine";
 
 export type { RecordingFormat };
@@ -214,18 +215,19 @@ export class Recorder {
     }
 
     /**
-     * Mute or unmute the microphone of the running recording: the helper then
-     * writes silence in place of mic audio (keeping the timeline aligned).
-     * Returns false when not recording or the write failed.
+     * Send the running helper a mic-mute control command (#178): "auto"
+     * follows Zoom's detected mute, "muted"/"live" is the user's override.
+     * While muted the helper writes silence in place of mic audio (keeping the
+     * timeline aligned). Returns false when not recording or the write failed.
      */
-    setMicMuted(muted: boolean): boolean {
+    setMicControl(command: MicControlCommand): boolean {
         if (!this._isRecording || !this.controlFilePath) return false;
         try {
-            this.writeControlFile(this.controlFilePath, muted ? "muted" : "live");
-            log("mic mute requested", { session: this.sessionId, muted });
+            this.writeControlFile(this.controlFilePath, command);
+            log("mic control requested", { session: this.sessionId, command });
             return true;
         } catch (e) {
-            log("mic mute write failed", {
+            log("mic control write failed", {
                 session: this.sessionId,
                 message: e instanceof Error ? e.message : String(e),
             });
@@ -245,12 +247,6 @@ export class Recorder {
                 /* ignore */
             }
         }
-    }
-
-    /** Test-only: arm a control-file path without spawning the helper (#178). */
-    armForMuteTest(controlFilePath: string): void {
-        this._isRecording = true;
-        this.controlFilePath = controlFilePath;
     }
 
     get isRecording(): boolean {

@@ -79,7 +79,34 @@ export function micMuteSource(state: MicMuteState): MicMuteSource {
     }
 }
 
-/** The control-file payload the helper understands. */
-export function micControlCommand(muted: boolean): "muted" | "live" {
-    return muted ? "muted" : "live";
+/**
+ * The control-file payload for the helper: "auto" (no override — the helper
+ * applies Zoom's detected state itself, with no plugin round trip) or the
+ * manual override "muted"/"live".
+ */
+export type MicControlCommand = "auto" | "muted" | "live";
+
+export function micControlCommand(state: MicMuteState): MicControlCommand {
+    if (state.manual === null) return "auto";
+    return state.manual ? "muted" : "live";
+}
+
+/**
+ * Classify Zoom menu item titles. Mirror of the helper's
+ * `ZoomMenuClassifier.classify` (swift-helper/.../MicMute.swift), kept here so
+ * the rule is unit-tested — keep the two in sync. Exact, case-insensitive,
+ * trimmed matches only: "Mute audio" is a substring of "Unmute audio", so a
+ * contains-check would misread a muted call as unmuted.
+ */
+export function classifyZoomMenuTitles(titles: readonly string[]): "muted" | "unmuted" | "unknown" {
+    let sawMute = false;
+    let sawUnmute = false;
+    for (const raw of titles) {
+        const title = raw.trim().toLowerCase();
+        if (title === "unmute audio") sawUnmute = true;
+        if (title === "mute audio") sawMute = true;
+    }
+    if (sawUnmute && !sawMute) return "muted";
+    if (sawMute && !sawUnmute) return "unmuted";
+    return "unknown";
 }
