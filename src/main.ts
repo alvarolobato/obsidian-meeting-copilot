@@ -6119,7 +6119,18 @@ export default class SystemRecordingPlugin extends Plugin {
     private async launchTranscriber(
         recording: TFile,
         mode: TranscribeMode = "auto",
-        opts: { fresh?: boolean; enrichAfter?: boolean; note?: TFile } = {}
+        opts: {
+            fresh?: boolean;
+            enrichAfter?: boolean;
+            note?: TFile;
+            /**
+             * Insert the transcript into exactly this note instead of
+             * re-resolving the recording's owner (recovery already identified
+             * the meeting by event_id; a same-name note now at the old path
+             * must not receive it).
+             */
+            insertInto?: TFile;
+        } = {}
     ): Promise<TranscribeOutcome> {
         // "fresh" = the auto-transcribe fired right after a stop (vs. a manual
         // re-transcribe). The fresh path appends its transcript to any existing
@@ -6167,7 +6178,8 @@ export default class SystemRecordingPlugin extends Plugin {
                     label,
                     mode,
                     signal,
-                    fresh
+                    fresh,
+                    opts.insertInto
                 );
             },
         });
@@ -6450,7 +6462,8 @@ export default class SystemRecordingPlugin extends Plugin {
         label: string,
         mode: TranscribeMode,
         signal: AbortSignal,
-        fresh = false
+        fresh = false,
+        insertInto?: TFile
     ): Promise<{ note: TFile; transcript: string } | null> {
         const res = await this.transcribeTakeToText(recording, label, mode, signal);
         if (res.kind === "empty") {
@@ -6502,7 +6515,8 @@ export default class SystemRecordingPlugin extends Plugin {
                 transcription: finalText,
                 file: null,
             },
-            fresh
+            fresh,
+            insertInto
         );
         console.warn(
             `[Meeting Copilot][transcribe] "${recording.name}" completed: note ${
@@ -7544,7 +7558,7 @@ export default class SystemRecordingPlugin extends Plugin {
                         break;
                     case "wait":
                         again = true;
-                        if (manifest) this.escalateOrphanHelper(dir, manifest);
+                        if (manifest && action.signal) this.escalateOrphanHelper(dir, manifest);
                         break;
                     case "discard":
                         this.sessions.remove(dir);
@@ -7852,7 +7866,11 @@ export default class SystemRecordingPlugin extends Plugin {
                 this.pendingAutoTranscribe.delete(recordingPath);
                 if (ac.signal.aborted) return this.shuttingDown ? "cancelled" : "skipped";
                 if (!audio) return "skipped";
-                return this.launchTranscriber(audio, "auto", { fresh: true, note });
+                return this.launchTranscriber(audio, "auto", {
+                    fresh: true,
+                    note,
+                    insertInto: note,
+                });
             })
             .catch((e): TranscribeOutcome => {
                 this.pendingAutoTranscribe.delete(recordingPath);
@@ -8122,7 +8140,8 @@ export default class SystemRecordingPlugin extends Plugin {
      */
     private async handleTranscriptionCompleted(
         payload: unknown,
-        append = false
+        append = false,
+        insertInto?: TFile
     ): Promise<{ note: TFile | null; transcript: string | null }> {
         let enrichTarget: TFile | null = null;
         let transcriptText: string | null = null;
@@ -8139,7 +8158,7 @@ export default class SystemRecordingPlugin extends Plugin {
             const transcript = raw && raw.trim().length > 0 ? raw : null;
             if (audio instanceof TFile && transcript) {
                 transcriptText = transcript;
-                const note = findMeetingNoteForAudio(this.app, audio);
+                const note = insertInto ?? findMeetingNoteForAudio(this.app, audio);
                 console.warn(
                     `[Meeting Copilot][transcribe] note match for "${audio.name}": ${
                         note ? note.path : "none"

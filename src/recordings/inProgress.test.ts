@@ -126,6 +126,10 @@ describe("isHelperAlive", () => {
 		expect(isHelperAlive(manifest, dir, deps({ ...live, command: "/usr/bin/vim notes" }))).toBe(false);
 	});
 
+	it("is unknown (not dead) when inspection fails", () => {
+		expect(isHelperAlive(manifest, dir, { inspect: () => "unknown", currentBootEpochMs: 500_000 })).toBe("unknown");
+	});
+
 	it("is dead for a pid from a previous boot", () => {
 		expect(isHelperAlive(manifest, dir, deps(live, 9_000_000))).toBe(false);
 	});
@@ -139,7 +143,7 @@ describe("isHelperAlive", () => {
 describe("isClaimLive", () => {
 	const self = { pid: 100, instanceId: "me" };
 	const base = { ownerPid: 100, instanceId: "me", bootEpochMs: 500_000, claimedAt: 1, recoverPid: null };
-	const deps = (over: Partial<{ inspect: (pid: number) => ProcessInfo | null; pidExists: (pid: number) => boolean }> = {}) => ({
+	const deps = (over: Partial<{ inspect: (pid: number) => ProcessInfo | null | "unknown"; pidExists: (pid: number) => boolean }> = {}) => ({
 		inspect: () => null,
 		pidExists: () => true,
 		currentBootEpochMs: 500_000,
@@ -157,6 +161,12 @@ describe("isClaimLive", () => {
 	it("…unless its recover child is verifiably still running", () => {
 		const inspect = () => ({ startedAtMs: 0, command: "/p/system-recorder recover --work-dir /w/s1 --output /v/x.m4a" });
 		expect(isClaimLive({ ...base, instanceId: "old", recoverPid: 55 }, self, "/w/s1", deps({ inspect }))).toBe(true);
+	});
+
+	it("an uninspectable recover child keeps the claim binding", () => {
+		expect(
+			isClaimLive({ ...base, instanceId: "old", recoverPid: 55 }, self, "/w/s1", deps({ inspect: () => "unknown" }))
+		).toBe(true);
 	});
 
 	it("another live process binds; a dead one or an earlier boot doesn't", () => {
@@ -246,6 +256,14 @@ describe("planSessionAction", () => {
 	it("waits while the helper is still running", () => {
 		expect(planSessionAction(snap({ helperAlive: true, rawStreamBytes: 10_000_000 }), "/vault")).toEqual({
 			kind: "wait",
+			signal: true,
+		});
+	});
+
+	it("only waits (never recovers, never signals) when the helper couldn't be inspected", () => {
+		expect(planSessionAction(snap({ helperAlive: "unknown", rawStreamBytes: 10_000_000 }), "/vault")).toEqual({
+			kind: "wait",
+			signal: false,
 		});
 	});
 

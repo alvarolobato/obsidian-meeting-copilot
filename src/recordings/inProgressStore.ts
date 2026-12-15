@@ -23,7 +23,7 @@ import {
 	parseSessionResult,
 	repairWavFile,
 	type ProcessDeps,
-	type ProcessInfo,
+	type InspectResult,
 	type SessionClaim,
 	type SessionFailure,
 	type SessionManifest,
@@ -38,19 +38,29 @@ export interface SessionSelf {
 	bootEpochMs: number;
 }
 
-/** `ps` for one pid (C locale so `lstart` month names parse); null if gone. */
-export function inspectProcess(pid: number): ProcessInfo | null {
+/**
+ * `ps` for one pid (C locale so `lstart` month names parse). `null` only when
+ * the process verifiably doesn't exist; any other failure (timeout, ps
+ * missing, unparseable output) is `"unknown"`.
+ */
+export function inspectProcess(pid: number): InspectResult {
+	let out: string;
 	try {
-		const out = execFileSync("ps", ["-p", String(pid), "-o", "lstart=", "-o", "command="], {
+		out = execFileSync("ps", ["-p", String(pid), "-o", "lstart=", "-o", "command="], {
 			encoding: "utf8",
 			timeout: 2000,
 			env: { ...process.env, LC_ALL: "C" },
 		});
-		const line = out.split("\n").find((l) => l.trim());
-		return line ? parsePsLine(line) : null;
-	} catch {
-		return null; // ps exits 1 for a pid that doesn't exist
+	} catch (e) {
+		// ps exits 1 with no output for a pid that doesn't exist; confirm with
+		// kill(0) so a ps failure for a live pid stays "unknown".
+		const status = (e as { status?: number }).status;
+		if (status === 1 && !pidExists(pid)) return null;
+		return pidExists(pid) ? "unknown" : null;
 	}
+	const line = out.split("\n").find((l) => l.trim());
+	if (!line) return pidExists(pid) ? "unknown" : null;
+	return parsePsLine(line) ?? "unknown";
 }
 
 function pidExists(pid: number): boolean {
@@ -65,7 +75,7 @@ function pidExists(pid: number): boolean {
 export class InProgressSessions {
 	constructor(
 		readonly root: string,
-		private readonly inspect: (pid: number) => ProcessInfo | null = inspectProcess,
+		private readonly inspect: (pid: number) => InspectResult = inspectProcess,
 		private readonly exists: (pid: number) => boolean = pidExists
 	) {}
 

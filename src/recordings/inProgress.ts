@@ -203,9 +203,16 @@ export function isSessionHelperProcess(
 	return true;
 }
 
+/**
+ * `ps` result for one pid: its info, `null` when the process does not exist,
+ * or `"unknown"` when inspection itself failed (timeout, ps unavailable) —
+ * which must never be mistaken for "dead".
+ */
+export type InspectResult = ProcessInfo | null | "unknown";
+
 /** Injected process inspection (`ps`), plus the current boot epoch. */
 export interface ProcessDeps {
-	inspect: (pid: number) => ProcessInfo | null;
+	inspect: (pid: number) => InspectResult;
 	currentBootEpochMs: number;
 }
 
@@ -215,18 +222,22 @@ function sameBoot(bootEpochMs: number, current: number, toleranceMs = 120_000): 
 }
 
 /**
- * Whether the session's own `start` helper is still running. "Alive but not
- * our helper" is dead: see {@link isSessionHelperProcess}.
+ * Whether the session's own `start` helper is still running: `true`,
+ * `false`, or `"unknown"` when its pid exists but couldn't be inspected
+ * (then recovery must wait — never touch raw streams a live helper may still
+ * be writing — and never signal the pid). "Alive but not our helper" is
+ * dead: see {@link isSessionHelperProcess}.
  */
 export function isHelperAlive(
 	manifest: Pick<SessionManifest, "helperPid" | "bootEpochMs" | "startedAt">,
 	dir: string,
 	deps: ProcessDeps
-): boolean {
+): boolean | "unknown" {
 	const pid = manifest.helperPid;
 	if (!pid || pid <= 1) return false;
 	if (!sameBoot(manifest.bootEpochMs, deps.currentBootEpochMs)) return false;
 	const info = deps.inspect(pid);
+	if (info === "unknown") return "unknown";
 	if (!info) return false;
 	return isSessionHelperProcess(info, {
 		dir,
@@ -287,6 +298,8 @@ export function isClaimLive(
 	if (!sameBoot(claim.bootEpochMs, deps.currentBootEpochMs)) return false;
 	if (claim.recoverPid) {
 		const info = deps.inspect(claim.recoverPid);
+		// Can't tell: assume it still runs rather than start a second recover.
+		if (info === "unknown") return true;
 		if (info && isSessionHelperProcess(info, { dir, subcommand: "recover" })) return true;
 	}
 	if (claim.ownerPid === self.pid) return false;
@@ -305,7 +318,7 @@ export type SessionAction =
 	/** Not ours to touch, or nothing to do yet. Silent. */
 	| { kind: "skip"; reason: "foreign-vault" | "invalid" | "claimed" | "failed" }
 	/** Helper still running (finalizing after a quit): look again later. */
-	| { kind: "wait" }
+	| { kind: "wait"; signal: boolean }
 	/** Finished take at `resultFile` (absolute): link + transcribe, then remove. */
 	| { kind: "adopt"; resultFile: string; unreadable: string[] }
 	/** Dead helper left raw streams: repair + `recover`, then adopt. */
@@ -337,7 +350,8 @@ export interface SessionSnapshot {
 	completedMix: string | null;
 	/** Unreadable raw streams named by the mix-complete marker (partial recovery). */
 	completedUnreadable: string[];
-	helperAlive: boolean;
+	/** See {@link isHelperAlive}; "unknown" defers recovery without signalling. */
+	helperAlive: boolean | "unknown";
 	/** Whether the finished file named by `result` still exists. */
 	resultFileExists: boolean;
 	/** Whether `manifest.recordingPath` exists in the vault. */
@@ -382,7 +396,10 @@ export function planSessionAction(
 			unreadable: snap.result.unreadable ?? [],
 		};
 	}
-	if (snap.helperAlive) return { kind: "wait" };
+	// A verified live helper may be asked to finish; an uninspectable one is
+	// only waited on.
+	if (snap.helperAlive === true) return { kind: "wait", signal: true };
+	if (snap.helperAlive === "unknown") return { kind: "wait", signal: false };
 	// A completed mix wins over leftover raw bytes: those may be half-deleted
 	// inputs (or a partial recovery's unreadable stream), and re-mixing them
 	// would replace a finished take with a worse one.
