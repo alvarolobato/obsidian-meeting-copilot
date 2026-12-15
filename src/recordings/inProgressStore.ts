@@ -8,35 +8,24 @@ import * as fs from "fs";
 import * as nodePath from "path";
 import { execFileSync } from "child_process";
 import {
-	SESSION_CLAIM,
 	SESSION_FAILED,
 	SESSION_MANIFEST,
 	SESSION_MIX_COMPLETE,
+	SESSION_NOTIFIED,
 	SESSION_RESULT,
 	SESSION_STREAMS,
 	SESSION_TRANSCRIBED,
-	isClaimLive,
 	isHelperAlive,
 	parsePsLine,
-	parseSessionClaim,
 	parseSessionManifest,
 	parseSessionResult,
 	repairWavFile,
-	type ProcessDeps,
 	type InspectResult,
-	type SessionClaim,
 	type SessionFailure,
 	type SessionManifest,
 	type SessionResult,
 	type SessionSnapshot,
 } from "./inProgress";
-
-/** The plugin instance asking (claims are per process + per plugin load). */
-export interface SessionSelf {
-	pid: number;
-	instanceId: string;
-	bootEpochMs: number;
-}
 
 /**
  * `ps` for one pid (C locale so `lstart` month names parse). `null` only when
@@ -49,7 +38,8 @@ export function inspectProcess(pid: number): InspectResult {
 		out = execFileSync("ps", ["-p", String(pid), "-o", "lstart=", "-o", "command="], {
 			encoding: "utf8",
 			timeout: 2000,
-			env: { ...process.env, LC_ALL: "C" },
+			// C locale so month names parse; UTC so DST/zone can't skew it.
+			env: { ...process.env, LC_ALL: "C", TZ: "UTC" },
 		});
 	} catch (e) {
 		// ps exits 1 with no output for a pid that doesn't exist; confirm with
@@ -75,8 +65,7 @@ function pidExists(pid: number): boolean {
 export class InProgressSessions {
 	constructor(
 		readonly root: string,
-		private readonly inspect: (pid: number) => InspectResult = inspectProcess,
-		private readonly exists: (pid: number) => boolean = pidExists
+		private readonly inspect: (pid: number) => InspectResult = inspectProcess
 	) {}
 
 	/** Creates the session folder and writes its manifest. Returns the folder. */
@@ -142,11 +131,7 @@ export class InProgressSessions {
 		}
 	}
 
-	private deps(self: SessionSelf): ProcessDeps & { pidExists: (pid: number) => boolean } {
-		return { inspect: this.inspect, currentBootEpochMs: self.bootEpochMs, pidExists: this.exists };
-	}
-
-	snapshot(dir: string, self: SessionSelf, now = Date.now()): SessionSnapshot {
+	snapshot(dir: string): SessionSnapshot {
 		const manifest = this.readManifest(dir);
 		const result = readJson(nodePath.join(dir, SESSION_RESULT), parseSessionResult);
 		let rawStreamBytes = 0;
@@ -158,119 +143,45 @@ export class InProgressSessions {
 			}
 		}
 		let mixFile: string | null = null;
-		if (manifest) {
+		const formats = manifest ? [manifest.format] : ["m4a", "wav"];
+		for (const fmt of formats) {
 			for (const stem of ["recording", "recovered"]) {
-				const mix = nodePath.join(dir, `${stem}.${manifest.format}`);
+				const mix = nodePath.join(dir, `${stem}.${fmt}`);
 				if (fs.existsSync(mix)) mixFile = mix;
 			}
 		}
 		let completedMix: string | null = null;
 		let completedUnreadable: string[] = [];
-		const marker = readJson(nodePath.join(dir, SESSION_MIX_COMPLETE), (raw) => {
-			try {
-				const v = JSON.parse(raw) as { mix?: unknown; unreadable?: unknown };
-				if (typeof v.mix !== "string") return null;
-				return {
-					mix: v.mix,
-					unreadable: Array.isArray(v.unreadable)
-						? v.unreadable.filter((x): x is string => typeof x === "string")
-						: [],
-				};
-			} catch {
-				return null;
-			}
-		});
-		if (marker && !marker.mix.includes("/") && !marker.mix.includes("..")) {
+		const marker = readMixComplete(dir);
+		if (marker) {
 			completedUnreadable = marker.unreadable;
 			const p = nodePath.join(dir, marker.mix);
 			if (fs.existsSync(p)) completedMix = p;
 		}
-		const claim = this.readClaim(dir);
-		let ageMs = 0;
-		try {
-			ageMs = now - fs.statSync(dir).mtimeMs;
-		} catch {
-			/* vanished */
-		}
+		let helperAliveMemo: boolean | "unknown" | undefined;
 		return {
 			manifest,
 			result,
 			rawStreamBytes,
 			mixFile,
+			mixCompleteMarker: marker !== null,
 			completedMix,
 			completedUnreadable,
-			helperAlive: manifest ? isHelperAlive(manifest, dir, this.deps(self)) : false,
+			helperAlive: () => {
+				if (helperAliveMemo === undefined) {
+					helperAliveMemo = manifest ? isHelperAlive(manifest, dir, this.inspect) : false;
+				}
+				return helperAliveMemo;
+			},
 			resultFileExists: result ? fs.existsSync(result.file) : false,
 			recordingExists: manifest
 				? fs.existsSync(nodePath.join(manifest.vaultBasePath, manifest.recordingPath))
 				: false,
-			claimedElsewhere:
-				!!claim &&
-				!(claim.ownerPid === self.pid && claim.instanceId === self.instanceId) &&
-				isClaimLive(claim, self, dir, this.deps(self)),
 			transcribed: fs.existsSync(nodePath.join(dir, SESSION_TRANSCRIBED)),
 			failure: this.readFailure(dir),
-			ageMs,
+			vaultExists: manifest ? fs.existsSync(manifest.vaultBasePath) : false,
+			notified: fs.existsSync(nodePath.join(dir, SESSION_NOTIFIED)),
 		};
-	}
-
-	// MARK: claims
-
-	readClaim(dir: string): SessionClaim | null {
-		return readJson(nodePath.join(dir, SESSION_CLAIM), parseSessionClaim);
-	}
-
-	/**
-	 * Claims the folder for this instance. False when another live instance
-	 * holds it. A stale claim is taken over. (Two instances racing the very
-	 * same instant is not a real case: one vault, one plugin instance at a
-	 * time — this guards a reloaded instance against its predecessor.)
-	 */
-	claim(dir: string, self: SessionSelf): boolean {
-		const existing = this.readClaim(dir);
-		if (
-			existing &&
-			!(existing.ownerPid === self.pid && existing.instanceId === self.instanceId) &&
-			isClaimLive(existing, self, dir, this.deps(self))
-		) {
-			return false;
-		}
-		const claim: SessionClaim = {
-			ownerPid: self.pid,
-			instanceId: self.instanceId,
-			bootEpochMs: self.bootEpochMs,
-			claimedAt: Date.now(),
-			recoverPid: null,
-		};
-		try {
-			writeJsonAtomic(nodePath.join(dir, SESSION_CLAIM), claim);
-			return true;
-		} catch {
-			return false;
-		}
-	}
-
-	/** Records the `recover` child running under this instance's claim. */
-	setClaimRecoverPid(dir: string, pid: number | null): void {
-		const c = this.readClaim(dir);
-		if (!c) return;
-		try {
-			writeJsonAtomic(nodePath.join(dir, SESSION_CLAIM), { ...c, recoverPid: pid });
-		} catch {
-			/* best effort */
-		}
-	}
-
-	/** Drops this instance's claim (no-op for someone else's). */
-	release(dir: string, self: SessionSelf): void {
-		const c = this.readClaim(dir);
-		if (c && c.ownerPid === self.pid && c.instanceId === self.instanceId) {
-			try {
-				fs.unlinkSync(nodePath.join(dir, SESSION_CLAIM));
-			} catch {
-				/* already gone */
-			}
-		}
 	}
 
 	// MARK: markers
@@ -294,7 +205,12 @@ export class InProgressSessions {
 			try {
 				const v = JSON.parse(raw) as Partial<SessionFailure>;
 				return typeof v.message === "string"
-					? { at: typeof v.at === "number" ? v.at : 0, message: v.message }
+					? {
+							at: typeof v.at === "number" ? v.at : 0,
+							message: v.message,
+							transient: v.transient === true,
+							notified: v.notified === true,
+						}
 					: null;
 			} catch {
 				return null;
@@ -302,12 +218,30 @@ export class InProgressSessions {
 		});
 	}
 
-	/** Keeps the folder for the user (skipped by later scans). */
-	markFailed(dir: string, message: string): void {
+	/** Keeps the folder for the user / a later retry. */
+	markFailed(dir: string, failure: Omit<SessionFailure, "at">): void {
 		try {
-			writeJsonAtomic(nodePath.join(dir, SESSION_FAILED), { at: Date.now(), message });
+			writeJsonAtomic(nodePath.join(dir, SESSION_FAILED), { at: Date.now(), ...failure });
 		} catch {
 			/* best effort */
+		}
+	}
+
+	/** Forgets a failure so the next scan tries the folder again. */
+	clearFailure(dir: string): void {
+		try {
+			fs.unlinkSync(nodePath.join(dir, SESSION_FAILED));
+		} catch {
+			/* none */
+		}
+	}
+
+	/** Remembers that the user was told about an orphaned folder. */
+	markNotified(dir: string): void {
+		try {
+			writeJsonAtomic(nodePath.join(dir, SESSION_NOTIFIED), { at: Date.now() });
+		} catch {
+			/* worst case: told again next load */
 		}
 	}
 
@@ -325,7 +259,12 @@ export class InProgressSessions {
 		}
 		for (const name of names) {
 			const p = nodePath.join(dir, name);
-			if (keepSet.has(nodePath.resolve(p)) || name === SESSION_MANIFEST || name === SESSION_FAILED) {
+			if (
+				keepSet.has(nodePath.resolve(p)) ||
+				name === SESSION_MANIFEST ||
+				name === SESSION_FAILED ||
+				name === SESSION_NOTIFIED
+			) {
 				continue;
 			}
 			try {
@@ -369,10 +308,90 @@ function readJson<T>(file: string, parse: (raw: string) => T | null): T | null {
 	}
 }
 
+/**
+ * Durable atomic JSON write: temp file, fsync, rename over the destination,
+ * then fsync the folder so the rename itself survives a power loss.
+ */
 function writeJsonAtomic(dest: string, value: unknown): void {
 	const tmp = `${dest}.tmp`;
-	fs.writeFileSync(tmp, JSON.stringify(value, null, 2));
+	const fd = fs.openSync(tmp, "w");
+	try {
+		fs.writeSync(fd, JSON.stringify(value, null, 2));
+		fs.fsyncSync(fd);
+	} finally {
+		fs.closeSync(fd);
+	}
 	fs.renameSync(tmp, dest);
+	fsyncDir(nodePath.dirname(dest));
+}
+
+function fsyncDir(dir: string): void {
+	try {
+		const fd = fs.openSync(dir, "r");
+		try {
+			fs.fsyncSync(fd);
+		} finally {
+			fs.closeSync(fd);
+		}
+	} catch {
+		/* best effort (not every fs allows fsync on a directory) */
+	}
+}
+
+/**
+ * The helper's `mix-complete.json`, if it parses and names a file inside the
+ * folder (same rule as the helper's own check). An empty/corrupt marker is
+ * treated as absent by both sides.
+ */
+function readMixComplete(dir: string): { mix: string; unreadable: string[] } | null {
+	return readJson(nodePath.join(dir, SESSION_MIX_COMPLETE), (raw) => {
+		try {
+			const v = JSON.parse(raw) as { mix?: unknown; unreadable?: unknown };
+			if (typeof v.mix !== "string" || !v.mix || v.mix.includes("/") || v.mix.includes("..")) {
+				return null;
+			}
+			return {
+				mix: v.mix,
+				unreadable: Array.isArray(v.unreadable)
+					? v.unreadable.filter((x): x is string => typeof x === "string")
+					: [],
+			};
+		} catch {
+			return null;
+		}
+	});
+}
+
+/**
+ * Moves a file, staging a cross-volume copy at `<to>.partial` (fsynced) and
+ * renaming it into place, so the destination only ever appears complete —
+ * an interrupted copy can't leave a truncated take that a later scan adopts.
+ * The source is removed only after the destination is in place.
+ */
+export function moveFileDurably(from: string, to: string): void {
+	try {
+		fs.renameSync(from, to);
+		return;
+	} catch (e) {
+		if ((e as NodeJS.ErrnoException).code !== "EXDEV") throw e;
+	}
+	const staging = `${to}.partial`;
+	try {
+		fs.rmSync(staging, { force: true });
+		fs.copyFileSync(from, staging);
+		const fd = fs.openSync(staging, "r+");
+		try {
+			fs.fsyncSync(fd);
+		} finally {
+			fs.closeSync(fd);
+		}
+		fs.renameSync(staging, to);
+		fsyncDir(nodePath.dirname(to));
+	} catch (e) {
+		fs.rmSync(staging, { force: true });
+		throw e;
+	}
+	fs.unlinkSync(from);
 }
 
 const nodeWavFs = {

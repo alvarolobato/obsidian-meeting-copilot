@@ -19,6 +19,7 @@ export const en = {
 		cleanupRecordings: "Clean up old recordings",
 		cancelTranscription: "Cancel transcription",
 		fixMeetingMetadata: "Fix meeting metadata for this note",
+		retryInterruptedRecordings: "Retry interrupted recordings",
 		showWelcome: "Show welcome screen",
 	},
 	menu: {
@@ -74,9 +75,20 @@ export const en = {
 		recoveredRecording: (note: string) =>
 			`Recovered an interrupted recording for ${note}`,
 		recoveredNoNote: (path: string) =>
-			`Recovered an interrupted recording: saved to ${path} (its meeting note was not found, so it wasn't linked or transcribed)`,
-		recoveryFailed: (where: string) =>
-			`Could not fully recover an interrupted recording. The audio is kept at ${where}`,
+			`its meeting note was not found; the recording is saved at ${path}`,
+		recoveryFailed: (why: string, where: string) =>
+			`Could not fully recover an interrupted recording (${why}). The audio is kept at ${where}`,
+		recoveryDeferred: (why: string, where: string) =>
+			`An interrupted recording is waiting (${why}). It is kept at ${where} and will be retried on the next start, or run "Retry interrupted recordings".`,
+		recoveryPartial: "part of the audio could not be read",
+		recoveryUnreadable: (dir: string) =>
+			`Found an interrupted recording whose details can't be read. Its audio is kept at ${dir}`,
+		recoveryVaultGone: (vault: string, dir: string) =>
+			`Found an interrupted recording from a vault that no longer exists (${vault}). Its audio is kept at ${dir}`,
+		recoveryStillPending:
+			"Some interrupted recordings are still waiting (a recorder still finishing, or notes not indexed yet). They are kept and will be retried on the next start, or run \"Retry interrupted recordings\".",
+		recoveryRetry: (retrying: number, kept: number, root: string) =>
+			`Retrying ${retrying} interrupted recording(s)${kept ? `; ${kept} kept for review in ${root}` : ""}`,
 		recoveryShowFolder: "Show in Finder",
 		recoveryDiscard: "Discard",
 		silentDiscarded: "No speech detected — recording discarded",

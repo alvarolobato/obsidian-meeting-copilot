@@ -262,16 +262,19 @@ final class AudioMixer: @unchecked Sendable {
         for stream in [systemStream, micStream] {
             stream.closed = true
             guard FileManager.default.fileExists(atPath: stream.tempURL.path) else { continue }
-            if let reader = try? AVAudioFile(forReading: stream.tempURL, commonFormat: .pcmFormatFloat32, interleaved: false) {
-                stream.framesWritten = reader.length
-            } else {
-                // A header-only file (stream never delivered audio) is fine to
-                // drop; anything bigger is audio we failed to read — keep it.
-                let size = (try? FileManager.default.attributesOfItem(atPath: stream.tempURL.path)[.size] as? NSNumber)?.int64Value ?? 0
-                if size > 8192 {
-                    unreadableStreamPaths.append(stream.tempURL.path)
-                }
+            let size = (try? FileManager.default.attributesOfItem(atPath: stream.tempURL.path)[.size] as? NSNumber)?.int64Value ?? 0
+            let reader = try? AVAudioFile(forReading: stream.tempURL, commonFormat: .pcmFormatFloat32, interleaved: false)
+            let frames = reader?.length ?? 0
+            if frames > 0 {
+                stream.framesWritten = frames
+            } else if size > 8192 {
+                // Unopenable, or "opens" with zero frames despite holding far
+                // more than a header (e.g. an unrepaired size field): that is
+                // audio we failed to read, not silence — keep it, never mix
+                // around it as if the stream were empty and then delete it.
+                unreadableStreamPaths.append(stream.tempURL.path)
             }
+            // else: header-only (the stream never delivered audio) — fine to drop.
         }
         for url in [outputURL, meSidecarURL, themSidecarURL, speechSidecarURL] {
             if FileManager.default.fileExists(atPath: url.path) {

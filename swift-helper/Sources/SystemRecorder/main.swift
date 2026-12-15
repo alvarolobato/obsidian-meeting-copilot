@@ -55,26 +55,61 @@ private func writeIgnoringErrors(_ fd: Int32, _ text: String) {
 /// Name of the "mix complete" marker in a durable session work dir.
 let mixCompleteMarkerName = "mix-complete.json"
 
+/// fsync a file or folder by path (best effort for folders; throws for files).
+func fsyncPath(_ path: String, isDirectory: Bool = false) throws {
+    let fd = open(path, O_RDONLY)
+    guard fd >= 0 else {
+        if isDirectory { return }
+        throw MixerError.writeFailed("could not open \(path) to sync it")
+    }
+    defer { close(fd) }
+    if fsync(fd) != 0 && !isDirectory {
+        throw MixerError.writeFailed("could not sync \(path) to disk")
+    }
+}
+
 /// Commit point between mixing and deleting the raw inputs: names the
 /// finished mix (its sidecars follow by naming convention) and any raw
 /// streams that could not be read (partial recovery; kept for the user).
-/// Written atomically (temp file + rename(2)); throws when it can't be
-/// persisted so the caller keeps every input. A session carrying it is
-/// resumed by moving that mix, never by re-mixing (possibly half-deleted)
-/// inputs.
+/// First fsyncs the mix and its sidecars, then writes the marker atomically
+/// (fsynced temp file + rename(2) + folder fsync), so after a power loss the
+/// marker never exists without the audio it vouches for. Throws when any of
+/// it can't be persisted, so the caller keeps every input. A session carrying
+/// it is resumed by moving that mix, never by re-mixing (possibly
+/// half-deleted) inputs.
 func writeMixComplete(workDir: URL?, mix: URL, unreadable: [String] = []) throws {
     guard let workDir else { return }
+    try fsyncPath(mix.path)
+    let sidecars = AudioMixer.sidecarURLs(forBase: mix)
+    for url in [sidecars.me, sidecars.them, sidecars.speech]
+    where FileManager.default.fileExists(atPath: url.path) {
+        try fsyncPath(url.path)
+    }
     let data = try JSONSerialization.data(withJSONObject: [
         "mix": mix.lastPathComponent, "unreadable": unreadable,
     ])
     let tmp = workDir.appendingPathComponent(mixCompleteMarkerName + ".tmp")
     let dest = workDir.appendingPathComponent(mixCompleteMarkerName)
     try data.write(to: tmp)
+    try fsyncPath(tmp.path)
     guard rename(tmp.path, dest.path) == 0 else {
         let err = String(cString: strerror(errno))
         try? FileManager.default.removeItem(at: tmp)
         throw MixerError.writeFailed("could not record the finished mix (\(err))")
     }
+    try fsyncPath(workDir.path, isDirectory: true)
+}
+
+/// The mix a parseable `mix-complete.json` names (a bare file name inside
+/// the folder), or nil when the marker is absent, empty or corrupt — the
+/// same rule the plugin applies, so both sides agree on what "complete" is.
+func readMixComplete(workDir: URL) -> String? {
+    let url = workDir.appendingPathComponent(mixCompleteMarkerName)
+    guard let data = try? Data(contentsOf: url),
+          let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+          let mix = obj["mix"] as? String, !mix.isEmpty,
+          !mix.contains("/"), !mix.contains("..") else { return nil }
+    return mix
 }
 
 /// Atomically writes `result.json` into a durable session work dir once the
@@ -464,9 +499,12 @@ if #available(macOS 13.0, *) {
     }
 
     // The plugin's process is our parent. When it goes away we are re-parented
-    // (to launchd, pid 1), which is the one signal that survives a hard
-    // Obsidian quit/crash where no stop file was ever written.
-    let originalParentPid = getppid()
+    // to launchd (pid 1) — the one signal that survives a hard Obsidian
+    // quit/crash where no stop file was ever written. A window reload or a
+    // plugin reload keeps the Obsidian process (our parent) alive, so this
+    // doesn't fire then: a reload goes through onunload's stop file, and a
+    // helper orphaned anyway is asked to finish by the next plugin
+    // instance's recovery scan (SIGTERM, verified by ps first).
 
     // Duration ticker + stop file / parent check every 0.5 seconds
     let startDate = Date()
@@ -477,7 +515,7 @@ if #available(macOS 13.0, *) {
             finish(reason: "stop file")
             return
         }
-        if getppid() != originalParentPid {
+        if getppid() == 1 {
             finish(reason: "parent process exited")
             return
         }

@@ -23,9 +23,10 @@ import type { RecordingFormat } from "../transcribe/sidecar";
 
 export const SESSION_MANIFEST = "session.json";
 export const SESSION_RESULT = "result.json";
-export const SESSION_CLAIM = "claim.json";
 export const SESSION_TRANSCRIBED = "transcribed.json";
 export const SESSION_FAILED = "failed.json";
+/** The user was told about an orphaned (unadoptable) folder. */
+export const SESSION_NOTIFIED = "notified.json";
 /** Helper's commit point between mixing and deleting raw inputs. */
 export const SESSION_MIX_COMPLETE = "mix-complete.json";
 /** Raw per-stream PCM temps; must match AudioMixer.workDir*StreamName. */
@@ -143,22 +144,24 @@ export interface ProcessInfo {
 const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 
 /**
- * Parses one `LC_ALL=C ps -p <pid> -o lstart= -o command=` line: a fixed
- * `Tue Dec 15 08:35:50 2026` local start time, then the command line.
+ * Parses one `LC_ALL=C TZ=UTC ps -p <pid> -o lstart= -o command=` line: a
+ * fixed `Tue Dec 15 08:35:50 2026` start time **in UTC** (the caller forces
+ * TZ=UTC so a DST change or zone difference can't skew it), then the
+ * command line.
  */
 export function parsePsLine(line: string): ProcessInfo | null {
 	const m = /^\s*\w{3}\s+(\w{3})\s+(\d{1,2})\s+(\d{1,2}):(\d{2}):(\d{2})\s+(\d{4})\s+(.+?)\s*$/.exec(line);
 	if (!m) return null;
 	const month = MONTHS.indexOf(m[1] ?? "");
 	if (month < 0) return null;
-	const startedAtMs = new Date(
+	const startedAtMs = Date.UTC(
 		Number(m[6]),
 		month,
 		Number(m[2]),
 		Number(m[3]),
 		Number(m[4]),
 		Number(m[5])
-	).getTime();
+	);
 	return Number.isFinite(startedAtMs) ? { startedAtMs, command: m[7] ?? "" } : null;
 }
 
@@ -172,24 +175,34 @@ export function isRecorderHelperCommand(comm: string): boolean {
 }
 
 /**
+ * The helper subcommand of a command line: the known subcommand token that
+ * immediately follows the helper executable (the first path, possibly with
+ * spaces, ending in our helper's name). Null when the command isn't our
+ * helper running a known subcommand.
+ */
+export function helperSubcommand(command: string): string | null {
+	const m = /(?:^|\/)(?:system-recorder|SystemRecorder) (start|recover|transcribe|list-devices)(?= |$)/.exec(
+		command
+	);
+	return m ? (m[1] ?? null) : null;
+}
+
+/**
  * Whether a live process is *this session's* helper run — not just any
- * process that happens to hold the pid. A pid can be reused within one boot
- * (by an unrelated process, this instance's own live helper, or a
- * `transcribe` run), so all of these must hold: the executable is our helper,
- * the command line runs `subcommand` against this session's folder, and (when
- * `expectedStartMs` is given) the process started around then.
+ * process that happens to hold the pid. A pid can be reused (by an unrelated
+ * process, this instance's own live helper, or a `transcribe` run), so all of
+ * these must hold: the executable is our helper, its subcommand token is
+ * exactly `subcommand`, `--work-dir` is exactly this session's folder, and
+ * (when `expectedStartMs` is given) the process started around then.
  */
 export function isSessionHelperProcess(
 	info: ProcessInfo,
 	expect: { dir: string; subcommand: "start" | "recover"; expectedStartMs?: number },
 	startToleranceMs = 120_000
 ): boolean {
-	// The executable path may contain spaces, so locate the subcommand and
-	// treat everything before it as the executable.
-	const at = info.command.indexOf(` ${expect.subcommand} `);
-	if (at < 0 || !isRecorderHelperCommand(info.command.slice(0, at))) return false;
+	if (helperSubcommand(info.command) !== expect.subcommand) return false;
 	// `--work-dir <dir>` as a whole argument (not a prefix of a longer path).
-	const flag = `--work-dir ${expect.dir}`;
+	const flag = ` --work-dir ${expect.dir}`;
 	const fi = info.command.indexOf(flag);
 	if (fi < 0) return false;
 	const after = info.command.charAt(fi + flag.length);
@@ -210,33 +223,23 @@ export function isSessionHelperProcess(
  */
 export type InspectResult = ProcessInfo | null | "unknown";
 
-/** Injected process inspection (`ps`), plus the current boot epoch. */
-export interface ProcessDeps {
-	inspect: (pid: number) => InspectResult;
-	currentBootEpochMs: number;
-}
-
-/** A pid recorded in another boot is never alive (pids are reused). */
-function sameBoot(bootEpochMs: number, current: number, toleranceMs = 120_000): boolean {
-	return !(bootEpochMs > 0 && Math.abs(current - bootEpochMs) > toleranceMs);
-}
-
 /**
  * Whether the session's own `start` helper is still running: `true`,
  * `false`, or `"unknown"` when its pid exists but couldn't be inspected
  * (then recovery must wait — never touch raw streams a live helper may still
  * be writing — and never signal the pid). "Alive but not our helper" is
- * dead: see {@link isSessionHelperProcess}.
+ * dead: see {@link isSessionHelperProcess}. No boot-epoch shortcut: the ps
+ * identity check (executable + subcommand + work dir + start time) is
+ * stricter, and an epoch drift could make a live helper look dead.
  */
 export function isHelperAlive(
-	manifest: Pick<SessionManifest, "helperPid" | "bootEpochMs" | "startedAt">,
+	manifest: Pick<SessionManifest, "helperPid" | "startedAt">,
 	dir: string,
-	deps: ProcessDeps
+	inspect: (pid: number) => InspectResult
 ): boolean | "unknown" {
 	const pid = manifest.helperPid;
 	if (!pid || pid <= 1) return false;
-	if (!sameBoot(manifest.bootEpochMs, deps.currentBootEpochMs)) return false;
-	const info = deps.inspect(pid);
+	const info = inspect(pid);
 	if (info === "unknown") return "unknown";
 	if (!info) return false;
 	return isSessionHelperProcess(info, {
@@ -246,77 +249,31 @@ export function isHelperAlive(
 	});
 }
 
-// MARK: - Claims (one handler per session folder)
-
-/**
- * `claim.json`: which plugin instance is handling (adopting/recovering) a
- * session folder. Prevents a reloaded plugin from running a second `recover`
- * (or a second adoption) on a folder an earlier instance is still on.
- */
-export interface SessionClaim {
-	ownerPid: number;
-	instanceId: string;
-	bootEpochMs: number;
-	claimedAt: number;
-	/** The `recover` child this claim is running, if any. */
-	recoverPid: number | null;
-}
-
-export function parseSessionClaim(raw: string): SessionClaim | null {
-	let v: unknown;
-	try {
-		v = JSON.parse(raw);
-	} catch {
-		return null;
-	}
-	if (!isRecord(v)) return null;
-	if (typeof v.ownerPid !== "number" || typeof v.instanceId !== "string") return null;
-	return {
-		ownerPid: v.ownerPid,
-		instanceId: v.instanceId,
-		bootEpochMs: typeof v.bootEpochMs === "number" ? v.bootEpochMs : 0,
-		claimedAt: typeof v.claimedAt === "number" ? v.claimedAt : 0,
-		recoverPid: typeof v.recoverPid === "number" ? v.recoverPid : null,
-	};
-}
-
-/**
- * Whether a claim still binds. Ours (same process + instance) always does.
- * Another instance in *this* process is an unloaded predecessor — stale,
- * except while the `recover` child it started is verifiably still running
- * (unload kills it; this covers a kill that didn't take). A claim from
- * another live process binds; one from a dead process or earlier boot
- * doesn't.
- */
-export function isClaimLive(
-	claim: SessionClaim,
-	self: { pid: number; instanceId: string },
-	dir: string,
-	deps: ProcessDeps & { pidExists: (pid: number) => boolean }
-): boolean {
-	if (claim.ownerPid === self.pid && claim.instanceId === self.instanceId) return true;
-	if (!sameBoot(claim.bootEpochMs, deps.currentBootEpochMs)) return false;
-	if (claim.recoverPid) {
-		const info = deps.inspect(claim.recoverPid);
-		// Can't tell: assume it still runs rather than start a second recover.
-		if (info === "unknown") return true;
-		if (info && isSessionHelperProcess(info, { dir, subcommand: "recover" })) return true;
-	}
-	if (claim.ownerPid === self.pid) return false;
-	return deps.pidExists(claim.ownerPid);
-}
-
 // MARK: - Session planning
 
-/** `failed.json`: recovery failed or was partial; kept for the user. */
+/**
+ * `failed.json`: the session needs the user, or a later retry. `transient`
+ * failures (helper not provisionable offline, timeout, note not indexed /
+ * not found yet, move into the vault failed) are retried on later loads and
+ * by the "Retry interrupted recordings" command; permanent ones (nothing
+ * mixable, partial recovery) are kept for the user.
+ */
 export interface SessionFailure {
 	at: number;
 	message: string;
+	transient: boolean;
+	/** The user was told about this folder (notify once). */
+	notified: boolean;
 }
 
 export type SessionAction =
-	/** Not ours to touch, or nothing to do yet. Silent. */
-	| { kind: "skip"; reason: "foreign-vault" | "invalid" | "claimed" | "failed" }
+	/** Not ours to touch, or nothing to do now. Silent. */
+	| { kind: "skip"; reason: "foreign-vault" | "invalid" | "failed" }
+	/**
+	 * A folder that holds audio but no plugin will ever adopt (unreadable
+	 * manifest, or its vault no longer exists): tell the user once.
+	 */
+	| { kind: "notify-orphan"; reason: "invalid" | "vault-gone"; vault?: string }
 	/** Helper still running (finalizing after a quit): look again later. */
 	| { kind: "wait"; signal: boolean }
 	/** Finished take at `resultFile` (absolute): link + transcribe, then remove. */
@@ -333,6 +290,8 @@ export type SessionAction =
 	 * those for the user (never re-transcribe, never delete them).
 	 */
 	| { kind: "keep-partial"; unreadable: string[] }
+	/** Can't proceed without the user (kept + notified). */
+	| { kind: "fail"; message: string; transient: boolean }
 	/** Fully handled already, or nothing salvageable: remove. */
 	| { kind: "discard"; reason: "done" | "empty" };
 
@@ -343,86 +302,133 @@ export interface SessionSnapshot {
 	rawStreamBytes: number;
 	/** An unmoved mix (`recording.<ext>` / `recovered.<ext>`) left in the folder. */
 	mixFile: string | null;
-	/**
-	 * The mix named by the helper's `mix-complete.json` (finished mix +
-	 * sidecars; raw inputs may be partly deleted), when it still exists.
-	 */
+	/** A parseable `mix-complete.json` exists. */
+	mixCompleteMarker: boolean;
+	/** The mix it names, when that file still exists in the folder. */
 	completedMix: string | null;
 	/**
 	 * Unreadable raw streams named by the mix-complete marker (partial
 	 * recovery) — kept even after the mix itself was moved away.
 	 */
 	completedUnreadable: string[];
-	/** See {@link isHelperAlive}; "unknown" defers recovery without signalling. */
-	helperAlive: boolean | "unknown";
+	/**
+	 * Lazy liveness of the session's helper (spawns `ps`), so only sessions
+	 * that actually need it pay for it.
+	 */
+	helperAlive: () => boolean | "unknown";
 	/** Whether the finished file named by `result` still exists. */
 	resultFileExists: boolean;
 	/** Whether `manifest.recordingPath` exists in the vault. */
 	recordingExists: boolean;
-	/** A binding claim by another plugin instance. */
-	claimedElsewhere: boolean;
 	/** The take was linked and its fresh transcription settled. */
 	transcribed: boolean;
 	failure: SessionFailure | null;
-	/** Age of the session folder (ms). */
-	ageMs: number;
+	/** Whether the manifest's vault folder still exists. */
+	vaultExists: boolean;
+	/** The user was already told about this (orphaned) folder. */
+	notified: boolean;
 }
 
 /** A WAV header alone is well under this; anything more holds audio. */
 const MIN_AUDIO_BYTES = 4096 + 1024;
 
+/** Whether the folder holds any audio worth telling the user about. */
+function holdsAudio(snap: SessionSnapshot): boolean {
+	return snap.rawStreamBytes > MIN_AUDIO_BYTES || !!snap.mixFile || !!snap.completedMix;
+}
+
+function union(a: string[] = [], b: string[] = []): string[] {
+	return [...new Set([...a, ...b])];
+}
+
+/**
+ * Decides what to do with one session folder. Cheap checks first; the
+ * helper's liveness (a `ps` call) only when the decision depends on it.
+ * `retryTransient`: false within a load once a transient failure was just
+ * recorded (so the scan doesn't spin on it).
+ */
 export function planSessionAction(
 	snap: SessionSnapshot,
-	vaultBasePath: string
+	vaultBasePath: string,
+	opts: { retryTransient: boolean } = { retryTransient: true }
 ): SessionAction {
 	const m = snap.manifest;
 	// An unreadable manifest can't say which vault owns the folder, and the
-	// folder may hold the only copy of a meeting: never delete it on our own.
-	if (!m) return { kind: "skip", reason: "invalid" };
+	// folder may hold the only copy of a meeting: never delete it on our own,
+	// but tell the user once.
+	if (!m) {
+		return holdsAudio(snap) && !snap.notified
+			? { kind: "notify-orphan", reason: "invalid" }
+			: { kind: "skip", reason: "invalid" };
+	}
 	if (nodePath.resolve(m.vaultBasePath) !== nodePath.resolve(vaultBasePath)) {
-		// Another vault's plugin owns it; leave it alone silently.
+		// Another vault's plugin owns it — unless that vault is gone, in which
+		// case nobody ever will: tell the user once (never delete silently).
+		if (!snap.vaultExists && holdsAudio(snap) && !snap.notified) {
+			return { kind: "notify-orphan", reason: "vault-gone", vault: m.vaultBasePath };
+		}
 		return { kind: "skip", reason: "foreign-vault" };
 	}
-	if (snap.claimedElsewhere) return { kind: "skip", reason: "claimed" };
-	// Failed/partial recoveries are kept for the user (notified once).
-	if (snap.failure) return { kind: "skip", reason: "failed" };
+	if (snap.failure && !(snap.failure.transient && opts.retryTransient)) {
+		return { kind: "skip", reason: "failed" };
+	}
+	const unreadable = union(snap.result?.unreadable, snap.completedUnreadable);
 	if (snap.transcribed) {
-		const unreadable = snap.result?.unreadable ?? [];
 		return unreadable.length
 			? { kind: "keep-partial", unreadable }
 			: { kind: "discard", reason: "done" };
 	}
 	if (snap.result && snap.resultFileExists) {
-		return {
-			kind: "adopt",
-			resultFile: snap.result.file,
-			unreadable: snap.result.unreadable ?? [],
-		};
+		return { kind: "adopt", resultFile: snap.result.file, unreadable };
 	}
-	// A verified live helper may be asked to finish; an uninspectable one is
-	// only waited on.
-	if (snap.helperAlive === true) return { kind: "wait", signal: true };
-	if (snap.helperAlive === "unknown") return { kind: "wait", signal: false };
-	// The take already reached its (reserved, session-unique) vault path but
-	// the result marker didn't follow (interrupted right after the move):
-	// adopt it rather than re-mix leftovers — a partial recovery's unreadable
-	// stream would otherwise send it back to a recover that refuses to run.
+	// The take already reached its (reserved, session-unique) vault path —
+	// moves land there atomically, so it is complete — but the result marker
+	// didn't follow: adopt it rather than re-mix leftovers.
 	if (snap.recordingExists) {
 		return {
 			kind: "adopt",
 			resultFile: nodePath.join(m.vaultBasePath, m.recordingPath),
-			unreadable: snap.completedUnreadable,
+			unreadable,
 		};
 	}
+	const alive = snap.helperAlive();
+	// A verified live helper may be asked to finish; an uninspectable one is
+	// only waited on.
+	if (alive === true) return { kind: "wait", signal: true };
+	if (alive === "unknown") return { kind: "wait", signal: false };
 	// A completed mix wins over leftover raw bytes: those may be half-deleted
 	// inputs (or a partial recovery's unreadable stream), and re-mixing them
 	// would replace a finished take with a worse one.
 	if (snap.completedMix) {
 		return { kind: "move-mix", mixFile: snap.completedMix, unreadable: snap.completedUnreadable };
 	}
+	if (snap.mixCompleteMarker) {
+		// The mix was finished (inputs may be partly deleted) but is neither in
+		// the folder nor at its vault path: don't rebuild from leftovers.
+		return {
+			kind: "fail",
+			message: "the finished recording is missing from its expected location",
+			transient: false,
+		};
+	}
 	if (snap.rawStreamBytes > MIN_AUDIO_BYTES) return { kind: "recover" };
 	if (snap.mixFile) return { kind: "move-mix", mixFile: snap.mixFile, unreadable: [] };
 	return { kind: "discard", reason: "empty" };
+}
+
+/**
+ * Whether a `recover` failure is worth retrying later (helper missing or
+ * outdated, spawn/timeout trouble, a move into the vault that failed) rather
+ * than a property of the audio itself.
+ */
+export function isTransientRecoverFailure(status: { message?: string; code?: string }): boolean {
+	if (status.code === "busy") return true;
+	const msg = status.message ?? "";
+	if (/^Usage:/m.test(msg)) return true; // helper too old for `recover`
+	if (/timed out|ENOENT|EACCES|spawn|could not move it into the vault|exited with code/i.test(msg)) {
+		return true;
+	}
+	return false;
 }
 
 /**

@@ -68,7 +68,7 @@ func runRecover(_ args: [String]) -> Never {
     // A session whose mix already completed is resumed by moving that mix
     // (the plugin's move-mix path), never by re-mixing its inputs, which may
     // be partly deleted. Refuse rather than overwrite it.
-    if FileManager.default.fileExists(atPath: workDir.appendingPathComponent(mixCompleteMarkerName).path) {
+    if readMixComplete(workDir: workDir) != nil {
         finish(["status": "error", "code": "mix-complete", "message": "This recording's mix is already complete; move it instead of recovering"], code: 4)
     }
 

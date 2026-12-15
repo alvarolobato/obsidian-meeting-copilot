@@ -1,12 +1,11 @@
 import { describe, it, expect } from "vitest";
 import {
 	computeWavPatch,
-	isClaimLive,
+	helperSubcommand,
+	isTransientRecoverFailure,
 	isHelperAlive,
 	isSessionHelperProcess,
 	parsePsLine,
-	parseSessionClaim,
-	type ProcessInfo,
 	newSessionId,
 	parseSessionManifest,
 	parseSessionResult,
@@ -69,11 +68,11 @@ describe("session manifest/result parsing", () => {
 });
 
 describe("parsePsLine", () => {
-	it("parses lstart + command", () => {
+	it("parses lstart (UTC) + command", () => {
 		const info = parsePsLine(
 			"Tue Dec 15 08:35:50 2026     /vault/plugins/mc/system-recorder start --output /v/a.m4a --work-dir /w/s1"
 		);
-		expect(info?.startedAtMs).toBe(new Date(2026, 11, 15, 8, 35, 50).getTime());
+		expect(info?.startedAtMs).toBe(Date.UTC(2026, 11, 15, 8, 35, 50));
 		expect(info?.command).toBe("/vault/plugins/mc/system-recorder start --output /v/a.m4a --work-dir /w/s1");
 	});
 
@@ -83,8 +82,26 @@ describe("parsePsLine", () => {
 	});
 });
 
+describe("helperSubcommand", () => {
+	it("reads the token right after the helper executable (paths may have spaces)", () => {
+		expect(helperSubcommand("/My Vault/p/system-recorder start --work-dir /w")).toBe("start");
+		expect(helperSubcommand("/p/SystemRecorder recover --work-dir /w")).toBe("recover");
+		expect(helperSubcommand("/p/system-recorder transcribe --manifest /w/m.json")).toBe("transcribe");
+		// Subcommand words inside the vault path don't confuse it.
+		expect(
+			helperSubcommand("/Users/me/My start recover Vault/plugins/mc/system-recorder recover --work-dir /w")
+		).toBe("recover");
+	});
+
+	it("is null for other programs or unknown subcommands", () => {
+		expect(helperSubcommand("/bin/zsh start --work-dir /w")).toBeNull();
+		expect(helperSubcommand("/p/system-recorder-evil start")).toBeNull();
+		expect(helperSubcommand("/p/system-recorder startx")).toBeNull();
+	});
+});
+
 describe("isSessionHelperProcess", () => {
-	const start = new Date(2026, 11, 15, 8, 35, 50).getTime();
+	const start = Date.UTC(2026, 11, 15, 8, 35, 50);
 	const info = (command: string, startedAtMs = start) => ({ startedAtMs, command });
 	const cmd = "/My Vault/plugins/mc/system-recorder start --output /v/a b.m4a --stop-file /t/s --split --work-dir /w/s1";
 
@@ -96,7 +113,10 @@ describe("isSessionHelperProcess", () => {
 		expect(isSessionHelperProcess(info(cmd), { dir: "/w/s", subcommand: "start" })).toBe(false);
 		expect(isSessionHelperProcess(info(cmd), { dir: "/w/s2", subcommand: "start" })).toBe(false);
 		expect(
-			isSessionHelperProcess(info("/p/system-recorder transcribe --manifest /w/s1/m.json"), { dir: "/w/s1", subcommand: "start" })
+			isSessionHelperProcess(info("/p/system-recorder transcribe --manifest /w/s1/m.json --work-dir /w/s1"), {
+				dir: "/w/s1",
+				subcommand: "start",
+			})
 		).toBe(false);
 		expect(isSessionHelperProcess(info(cmd), { dir: "/w/s1", subcommand: "recover" })).toBe(false);
 	});
@@ -115,187 +135,133 @@ describe("isHelperAlive", () => {
 		startedAtMs: 1000,
 		command: "/p/system-recorder start --output /v/a.m4a --work-dir /w/s1",
 	};
-	const deps = (inspect: ProcessInfo | null, boot = 500_000) => ({
-		inspect: () => inspect,
-		currentBootEpochMs: boot,
-	});
 
 	it("is alive only when the pid is verifiably this session's helper", () => {
-		expect(isHelperAlive(manifest, dir, deps(live))).toBe(true);
-		expect(isHelperAlive(manifest, dir, deps(null))).toBe(false);
-		expect(isHelperAlive(manifest, dir, deps({ ...live, command: "/usr/bin/vim notes" }))).toBe(false);
+		expect(isHelperAlive(manifest, dir, () => live)).toBe(true);
+		expect(isHelperAlive(manifest, dir, () => null)).toBe(false);
+		expect(isHelperAlive(manifest, dir, () => ({ ...live, command: "/usr/bin/vim notes" }))).toBe(false);
 	});
 
 	it("is unknown (not dead) when inspection fails", () => {
-		expect(isHelperAlive(manifest, dir, { inspect: () => "unknown", currentBootEpochMs: 500_000 })).toBe("unknown");
+		expect(isHelperAlive(manifest, dir, () => "unknown")).toBe("unknown");
 	});
 
-	it("is dead for a pid from a previous boot", () => {
-		expect(isHelperAlive(manifest, dir, deps(live, 9_000_000))).toBe(false);
+	it("has no boot-epoch shortcut: a verified live helper is alive", () => {
+		expect(isHelperAlive({ ...manifest, startedAt: 1000 }, dir, () => live)).toBe(true);
 	});
 
 	it("is dead without a usable pid", () => {
-		expect(isHelperAlive({ ...manifest, helperPid: null }, dir, deps(live))).toBe(false);
-		expect(isHelperAlive({ ...manifest, helperPid: 1 }, dir, deps(live))).toBe(false);
+		expect(isHelperAlive({ ...manifest, helperPid: null }, dir, () => live)).toBe(false);
+		expect(isHelperAlive({ ...manifest, helperPid: 1 }, dir, () => live)).toBe(false);
 	});
 });
 
-describe("isClaimLive", () => {
-	const self = { pid: 100, instanceId: "me" };
-	const base = { ownerPid: 100, instanceId: "me", bootEpochMs: 500_000, claimedAt: 1, recoverPid: null };
-	const deps = (over: Partial<{ inspect: (pid: number) => ProcessInfo | null | "unknown"; pidExists: (pid: number) => boolean }> = {}) => ({
-		inspect: () => null,
-		pidExists: () => true,
-		currentBootEpochMs: 500_000,
-		...over,
-	});
-
-	it("our own claim binds", () => {
-		expect(isClaimLive(base, self, "/w/s1", deps())).toBe(true);
-	});
-
-	it("an unloaded predecessor in this process is stale…", () => {
-		expect(isClaimLive({ ...base, instanceId: "old" }, self, "/w/s1", deps())).toBe(false);
-	});
-
-	it("…unless its recover child is verifiably still running", () => {
-		const inspect = () => ({ startedAtMs: 0, command: "/p/system-recorder recover --work-dir /w/s1 --output /v/x.m4a" });
-		expect(isClaimLive({ ...base, instanceId: "old", recoverPid: 55 }, self, "/w/s1", deps({ inspect }))).toBe(true);
-	});
-
-	it("an uninspectable recover child keeps the claim binding", () => {
+describe("isTransientRecoverFailure", () => {
+	it("retries helper/environment trouble", () => {
+		expect(isTransientRecoverFailure({ code: "busy" })).toBe(true);
+		expect(isTransientRecoverFailure({ message: "Usage: system-recorder start …" })).toBe(true);
+		expect(isTransientRecoverFailure({ message: "Recovering the recording timed out" })).toBe(true);
+		expect(isTransientRecoverFailure({ message: "spawn ENOENT" })).toBe(true);
 		expect(
-			isClaimLive({ ...base, instanceId: "old", recoverPid: 55 }, self, "/w/s1", deps({ inspect: () => "unknown" }))
+			isTransientRecoverFailure({ message: "Recovered the recording but could not move it into the vault (x)" })
 		).toBe(true);
 	});
 
-	it("another live process binds; a dead one or an earlier boot doesn't", () => {
-		expect(isClaimLive({ ...base, ownerPid: 200 }, self, "/w/s1", deps())).toBe(true);
-		expect(isClaimLive({ ...base, ownerPid: 200 }, self, "/w/s1", deps({ pidExists: () => false }))).toBe(false);
-		expect(isClaimLive({ ...base, ownerPid: 200, bootEpochMs: 1 }, self, "/w/s1", deps())).toBe(false);
-	});
-
-	it("parses claims", () => {
-		expect(parseSessionClaim(JSON.stringify(base))).toEqual(base);
-		expect(parseSessionClaim("{}")).toBeNull();
-		expect(parseSessionClaim("x")).toBeNull();
+	it("keeps audio-level failures permanent", () => {
+		expect(isTransientRecoverFailure({ message: "Failed to recover recording: No audio was captured" })).toBe(false);
 	});
 });
 
 describe("planSessionAction", () => {
-	const snap = (over: Partial<SessionSnapshot>): SessionSnapshot => ({
-		manifest,
-		result: null,
-		rawStreamBytes: 0,
-		mixFile: null,
-		completedMix: null,
-		completedUnreadable: [],
-		helperAlive: false,
-		resultFileExists: false,
-		recordingExists: false,
-		claimedElsewhere: false,
-		transcribed: false,
-		failure: null,
-		ageMs: 0,
-		...over,
-	});
+	const snap = (over: Partial<SessionSnapshot> & { alive?: boolean | "unknown" }): SessionSnapshot => {
+		const { alive = false, ...rest } = over;
+		return {
+			manifest,
+			result: null,
+			rawStreamBytes: 0,
+			mixFile: null,
+			mixCompleteMarker: false,
+			completedMix: null,
+			completedUnreadable: [],
+			helperAlive: () => alive,
+			resultFileExists: false,
+			recordingExists: false,
+			transcribed: false,
+			failure: null,
+			vaultExists: true,
+			notified: false,
+			...rest,
+		};
+	};
 	const result = { status: "stopped" as const, file: "/vault/Meetings/Recordings/a.m4a" };
+	const failure = (transient: boolean) => ({ at: 1, message: "x", transient, notified: true });
 
-	it("never deletes a session with an unreadable manifest (however old); skips other vaults", () => {
+	it("never deletes a session with an unreadable manifest; notifies once if it holds audio", () => {
 		expect(planSessionAction(snap({ manifest: null }), "/vault")).toEqual({ kind: "skip", reason: "invalid" });
-		expect(planSessionAction(snap({ manifest: null, ageMs: 365 * 24 * 3600_000 }), "/vault")).toEqual({
+		expect(planSessionAction(snap({ manifest: null, rawStreamBytes: 1e7 }), "/vault")).toEqual({
+			kind: "notify-orphan",
+			reason: "invalid",
+		});
+		expect(planSessionAction(snap({ manifest: null, rawStreamBytes: 1e7, notified: true }), "/vault")).toEqual({
 			kind: "skip",
 			reason: "invalid",
 		});
-		expect(planSessionAction(snap({}), "/other")).toEqual({ kind: "skip", reason: "foreign-vault" });
 	});
 
-	it("leaves a folder claimed by another live instance alone", () => {
-		expect(planSessionAction(snap({ claimedElsewhere: true, rawStreamBytes: 1e7 }), "/vault")).toEqual({
-			kind: "skip",
-			reason: "claimed",
+	it("leaves other vaults alone, but reports one whose vault is gone (once)", () => {
+		expect(planSessionAction(snap({ rawStreamBytes: 1e7 }), "/other")).toEqual({ kind: "skip", reason: "foreign-vault" });
+		expect(planSessionAction(snap({ rawStreamBytes: 1e7, vaultExists: false }), "/other")).toEqual({
+			kind: "notify-orphan",
+			reason: "vault-gone",
+			vault: "/vault",
 		});
+		expect(
+			planSessionAction(snap({ rawStreamBytes: 1e7, vaultExists: false, notified: true }), "/other")
+		).toEqual({ kind: "skip", reason: "foreign-vault" });
 	});
 
-	it("keeps failed/partial sessions for the user", () => {
+	it("keeps permanent failures; retries transient ones unless suppressed this load", () => {
+		expect(planSessionAction(snap({ failure: failure(false), rawStreamBytes: 1e7 }), "/vault")).toEqual({
+			kind: "skip",
+			reason: "failed",
+		});
+		expect(planSessionAction(snap({ failure: failure(true), rawStreamBytes: 1e7 }), "/vault")).toEqual({
+			kind: "recover",
+		});
 		expect(
-			planSessionAction(snap({ failure: { at: 1, message: "x" }, transcribed: true }), "/vault")
+			planSessionAction(snap({ failure: failure(true), rawStreamBytes: 1e7 }), "/vault", { retryTransient: false })
 		).toEqual({ kind: "skip", reason: "failed" });
 	});
 
-	it("removes a session whose take was already transcribed (never re-transcribes)", () => {
+	it("removes a transcribed session — but keeps any partial recovery's unreadable audio", () => {
+		expect(planSessionAction(snap({ transcribed: true, result, resultFileExists: true }), "/vault")).toEqual({
+			kind: "discard",
+			reason: "done",
+		});
 		expect(
-			planSessionAction(snap({ transcribed: true, result, resultFileExists: true }), "/vault")
-		).toEqual({ kind: "discard", reason: "done" });
-	});
-
-	it("keeps a partial recovery's unreadable audio even once transcribed", () => {
-		expect(
-			planSessionAction(
-				snap({ transcribed: true, result: { ...result, unreadable: ["/w/mic.wav"] }, resultFileExists: true }),
-				"/vault"
-			)
-		).toEqual({ kind: "keep-partial", unreadable: ["/w/mic.wav"] });
-	});
-
-	it("moves a completed mix rather than re-mixing leftover (possibly half-deleted) inputs", () => {
-		expect(
-			planSessionAction(
-				snap({ completedMix: "/w/recovered.m4a", completedUnreadable: ["/w/mic.wav"], rawStreamBytes: 10_000_000 }),
-				"/vault"
-			)
-		).toEqual({ kind: "move-mix", mixFile: "/w/recovered.m4a", unreadable: ["/w/mic.wav"] });
-	});
-
-	it("adopts a finished take whose file exists, even if the helper pid looks alive", () => {
-		expect(
-			planSessionAction(snap({ result: { ...result, unreadable: ["/w/mic.wav"] }, resultFileExists: true, helperAlive: true }), "/vault")
-		).toEqual({ kind: "adopt", resultFile: result.file, unreadable: ["/w/mic.wav"] });
-	});
-
-	it("waits while the helper is still running", () => {
-		expect(planSessionAction(snap({ helperAlive: true, rawStreamBytes: 10_000_000 }), "/vault")).toEqual({
-			kind: "wait",
-			signal: true,
+			planSessionAction(snap({ transcribed: true, result: { ...result, unreadable: ["/w/a.wav"] } }), "/vault")
+		).toEqual({ kind: "keep-partial", unreadable: ["/w/a.wav"] });
+		// Listed only by the mix-complete marker (result.json never written).
+		expect(planSessionAction(snap({ transcribed: true, completedUnreadable: ["/w/mic.wav"] }), "/vault")).toEqual({
+			kind: "keep-partial",
+			unreadable: ["/w/mic.wav"],
 		});
 	});
 
-	it("only waits (never recovers, never signals) when the helper couldn't be inspected", () => {
-		expect(planSessionAction(snap({ helperAlive: "unknown", rawStreamBytes: 10_000_000 }), "/vault")).toEqual({
-			kind: "wait",
-			signal: false,
-		});
+	it("adopts a finished take without asking ps", () => {
+		let asked = false;
+		const s = snap({ result: { ...result, unreadable: ["/w/mic.wav"] }, resultFileExists: true });
+		s.helperAlive = () => {
+			asked = true;
+			return true;
+		};
+		expect(planSessionAction(s, "/vault")).toEqual({ kind: "adopt", resultFile: result.file, unreadable: ["/w/mic.wav"] });
+		expect(asked).toBe(false);
 	});
 
-	it("recovers raw streams a dead helper left behind", () => {
-		expect(planSessionAction(snap({ rawStreamBytes: 10_000_000 }), "/vault")).toEqual({ kind: "recover" });
+	it("adopts a take already at its vault path (with the marker's unreadable list) before raw recovery", () => {
 		expect(
-			planSessionAction(snap({ result, resultFileExists: false, rawStreamBytes: 10_000_000 }), "/vault")
-		).toEqual({ kind: "recover" });
-	});
-
-	it("moves an unmoved mix when the streams are gone", () => {
-		expect(planSessionAction(snap({ mixFile: "/w/recording.m4a" }), "/vault")).toEqual({
-			kind: "move-mix",
-			mixFile: "/w/recording.m4a",
-			unreadable: [],
-		});
-	});
-
-	it("adopts the recording at its vault path when only the result marker is missing", () => {
-		expect(planSessionAction(snap({ recordingExists: true }), "/vault")).toEqual({
-			kind: "adopt",
-			resultFile: "/vault/Meetings/Recordings/2026-12-15 0800 Day 2.m4a",
-			unreadable: [],
-		});
-	});
-
-	it("adopts an already-moved partial recovery instead of re-running recover on its kept stream", () => {
-		expect(
-			planSessionAction(
-				snap({ recordingExists: true, rawStreamBytes: 10_000_000, completedUnreadable: ["/w/mic.wav"] }),
-				"/vault"
-			)
+			planSessionAction(snap({ recordingExists: true, rawStreamBytes: 1e7, completedUnreadable: ["/w/mic.wav"] }), "/vault")
 		).toEqual({
 			kind: "adopt",
 			resultFile: "/vault/Meetings/Recordings/2026-12-15 0800 Day 2.m4a",
@@ -303,11 +269,38 @@ describe("planSessionAction", () => {
 		});
 	});
 
-	it("discards a session with nothing salvageable (header-only streams)", () => {
-		expect(planSessionAction(snap({ rawStreamBytes: 4096 }), "/vault")).toEqual({
-			kind: "discard",
-			reason: "empty",
+	it("waits while the helper is alive; only signals a verified one", () => {
+		expect(planSessionAction(snap({ alive: true, rawStreamBytes: 1e7 }), "/vault")).toEqual({ kind: "wait", signal: true });
+		expect(planSessionAction(snap({ alive: "unknown", rawStreamBytes: 1e7 }), "/vault")).toEqual({
+			kind: "wait",
+			signal: false,
 		});
+	});
+
+	it("moves a completed mix rather than re-mixing leftover inputs", () => {
+		expect(
+			planSessionAction(
+				snap({ mixCompleteMarker: true, completedMix: "/w/recovered.m4a", completedUnreadable: ["/w/mic.wav"], rawStreamBytes: 1e7 }),
+				"/vault"
+			)
+		).toEqual({ kind: "move-mix", mixFile: "/w/recovered.m4a", unreadable: ["/w/mic.wav"] });
+	});
+
+	it("never rebuilds from leftovers once the mix completed but went missing", () => {
+		expect(planSessionAction(snap({ mixCompleteMarker: true, rawStreamBytes: 1e7 }), "/vault")).toMatchObject({
+			kind: "fail",
+			transient: false,
+		});
+	});
+
+	it("recovers raw streams, moves an unmarked mix, or discards an empty session", () => {
+		expect(planSessionAction(snap({ rawStreamBytes: 1e7 }), "/vault")).toEqual({ kind: "recover" });
+		expect(planSessionAction(snap({ mixFile: "/w/recording.m4a" }), "/vault")).toEqual({
+			kind: "move-mix",
+			mixFile: "/w/recording.m4a",
+			unreadable: [],
+		});
+		expect(planSessionAction(snap({ rawStreamBytes: 4096 }), "/vault")).toEqual({ kind: "discard", reason: "empty" });
 	});
 });
 
