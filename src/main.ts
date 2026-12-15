@@ -203,6 +203,11 @@ import {
     parseSpeechWindows,
     sidecarPathsFor,
 } from "./transcribe/sidecar";
+import {
+    applyIgnoreMic,
+    isIgnoringMic,
+    planTakeTranscription,
+} from "./transcribe/micPolicy";
 import { preferWindows, pregateSources, type SpeechWindows } from "./transcribe/diarize";
 import { computeSpeechWindows } from "./transcribe/vadWindows";
 import { parseDictionary } from "./transcribe/dictionary";
@@ -563,6 +568,18 @@ export default class SystemRecordingPlugin extends Plugin {
         this.addRibbonIcon(DASHBOARD_ICON, t().ribbon.openDashboard, () =>
             void this.openDashboard()
         );
+        this.addCommand({
+            id: "toggle-ignore-mic",
+            name: t().commands.toggleIgnoreMic,
+            checkCallback: (checking) => {
+                const file = this.app.workspace.getActiveFile();
+                if (!(file instanceof TFile) || !this.isMeetingNote(file)) {
+                    return false;
+                }
+                if (!checking) void this.toggleIgnoreMic(file);
+                return true;
+            },
+        });
         this.addCommand({
             id: "open-dashboard",
             name: t().commands.openDashboard,
@@ -3139,6 +3156,10 @@ export default class SystemRecordingPlugin extends Plugin {
             fetchMeetings: (fromMs, toMs) => this.fetchAgendaMeetings(fromMs, toMs),
             isRecordingThis: (m) => this.isRecordingMeeting(m),
             isStoppingThis: (m) => this.isStoppingMeeting(m),
+            isIgnoringMic: (m) => !!m.note && this.noteIgnoresMicCached(m.note),
+            onToggleIgnoreMic: (m) => {
+                if (m.note) void this.toggleIgnoreMic(m.note);
+            },
             onOpenOrCreate: (m) => void this.openOrCreateNote(m),
             onCreateAndRecord: (m) => this.startRecordingForMeeting(m),
             onCreateNote: (m) => void this.createNoteOnly(m),
@@ -5429,6 +5450,10 @@ export default class SystemRecordingPlugin extends Plugin {
             onSkip: () => {},
             isRecordingThis: (m) => this.isRecordingMeeting(m),
             isStoppingThis: (m) => this.isStoppingMeeting(m),
+            isIgnoringMic: (m) => !!m.note && this.noteIgnoresMicCached(m.note),
+            onToggleIgnoreMic: (m) => {
+                if (m.note) void this.toggleIgnoreMic(m.note);
+            },
         };
     }
 
@@ -5985,6 +6010,66 @@ export default class SystemRecordingPlugin extends Plugin {
     }
 
     /**
+     * Whether the take's owning meeting note has "Ignore my microphone" on.
+     * Reads the note's text (not just the metadata cache) so a toggle made a
+     * moment ago is honored by the very next transcription, then falls back to
+     * the cache if the read fails.
+     */
+    private async noteIgnoresMic(recording: TFile): Promise<boolean> {
+        const note = findMeetingNoteForAudio(this.app, recording);
+        return note ? this.noteHasIgnoreMic(note) : false;
+    }
+
+    private async noteHasIgnoreMic(note: TFile): Promise<boolean> {
+        try {
+            const fm = parseFrontmatter(await this.app.vault.read(note));
+            if (fm) return isIgnoringMic(fm);
+        } catch {
+            /* fall through to the cache */
+        }
+        return isIgnoringMic(
+            this.app.metadataCache.getFileCache(note)?.frontmatter as
+                | Record<string, unknown>
+                | undefined
+        );
+    }
+
+    /** Synchronous read for menus (the cache is current by the time one opens). */
+    private noteIgnoresMicCached(note: TFile): boolean {
+        return isIgnoringMic(
+            this.app.metadataCache.getFileCache(note)?.frontmatter as
+                | Record<string, unknown>
+                | undefined
+        );
+    }
+
+    /**
+     * Flips the note's "Ignore my microphone" flag. Recording is unaffected
+     * (the mic sidecar is still written), so this is fully reversible; it only
+     * changes what future transcriptions use. It doesn't re-transcribe on its
+     * own — when the note already has a transcript, the notice says how.
+     */
+    private async toggleIgnoreMic(note: TFile): Promise<void> {
+        const next = !(await this.noteHasIgnoreMic(note));
+        await this.app.fileManager.processFrontMatter(note, (fm) => {
+            applyIgnoreMic(fm as Record<string, unknown>, next);
+        });
+        mcLog("transcribe", "ignore-mic toggled", { note: note.path, on: next });
+        const hasTranscript = this.noteHasSavedTranscript(note);
+        const n = t().notices;
+        new Notice(
+            next
+                ? hasTranscript
+                    ? `${n.ignoreMicOn} ${n.ignoreMicRetranscribeHint}`
+                    : n.ignoreMicOn
+                : hasTranscript
+                  ? `${n.ignoreMicOff} ${n.ignoreMicRetranscribeHint}`
+                  : n.ignoreMicOff
+        );
+        this.agendaEvents.emit("changed", undefined);
+    }
+
+    /**
      * Resolves a vault path to a TFile only when the file actually exists on
      * disk. Checks the vault adapter first (no index lag) so a sidecar that was
      * never written returns immediately, then reuses the retry helper so a
@@ -6157,9 +6242,48 @@ export default class SystemRecordingPlugin extends Plugin {
             // setting, "diarized" forces it on, "mixed" forces it off. A null
             // back from the diarized pass means it didn't apply or fell back, in
             // which case we transcribe the mixed wav (which always exists).
-            const wantDiarized =
-                mode === "diarized" ||
-                (mode === "auto" && this.shouldSeparateSpeakers());
+            //
+            // The owning note's "Ignore my microphone" flag (frontmatter, read
+            // fresh on every take so a toggle applies to the very next fresh,
+            // manual or multi-take transcription) overrides this: with a
+            // `.them` sidecar on disk it transcribes system audio alone.
+            const ignoreMic = await this.noteIgnoresMic(recording);
+            const themPath = sidecarPathsFor(recording.path).them;
+            const plan = planTakeTranscription({
+                recordingPath: recording.path,
+                themPath,
+                themExists: ignoreMic
+                    ? await this.app.vault.adapter.exists(themPath)
+                    : false,
+                ignoreMic,
+                mode,
+                separationEnabled:
+                    mode === "auto" ? this.shouldSeparateSpeakers() : false,
+            });
+            if (plan.ignoreMicUnavailable) {
+                mcLog("transcribe", "ignore-mic unavailable", {
+                    recording: recording.path,
+                    reason: "no them sidecar",
+                });
+                new Notice(t().notices.ignoreMicNoTracks);
+            }
+            const source = plan.themOnly
+                ? await this.resolveExistingFile(plan.sourcePath)
+                : recording;
+            if (!source) {
+                return {
+                    kind: "error",
+                    message: t().notices.ignoreMicMissingTrack,
+                };
+            }
+            if (plan.themOnly) {
+                mcLog("transcribe", "ignore-mic: them only", {
+                    recording: recording.path,
+                    source: source.path,
+                    mode,
+                });
+            }
+            const wantDiarized = plan.diarize;
             // Whether the *intended* backend is local, sampled before building it
             // so a provisioning failure (model/helper download) can fall back too.
             const useLocal = this.settings.transcriptionBackend === "local";
@@ -6170,7 +6294,8 @@ export default class SystemRecordingPlugin extends Plugin {
                 const diarizedText = wantDiarized
                     ? await this.tryDiarizedTranscribe(
                           recording,
-                          mode === "diarized",
+                          // Already told the user there are no separate tracks.
+                          mode === "diarized" && !plan.ignoreMicUnavailable,
                           backend,
                           onProgress,
                           signal
@@ -6179,7 +6304,7 @@ export default class SystemRecordingPlugin extends Plugin {
                 diarized = diarizedText !== null;
                 rawText =
                     diarizedText ??
-                    (await transcribeAudio(recording, backend, signal, onProgress));
+                    (await transcribeAudio(source, backend, signal, onProgress));
             } catch (e) {
                 // On-device transcription can fail hard (model/helper missing, a
                 // decode error, an OOM). When the user opted into "fall back to
@@ -6202,7 +6327,7 @@ export default class SystemRecordingPlugin extends Plugin {
                         this.buildTranscribeConfig(which)
                     );
                     return transcribeAudio(
-                        recording,
+                        source,
                         remote,
                         signal,
                         onProgress

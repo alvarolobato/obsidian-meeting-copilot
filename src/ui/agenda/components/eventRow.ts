@@ -25,6 +25,13 @@ export interface RowHandlers {
 	isRecordingThis: (m: AgendaMeeting) => boolean;
 	/** True when a stop has been requested but the helper has not exited yet. */
 	isStoppingThis: (m: AgendaMeeting) => boolean;
+	/**
+	 * True when the meeting's note has "Ignore my microphone" on. Optional so
+	 * a host without the feature simply doesn't show the toggle.
+	 */
+	isIgnoringMic?: (m: AgendaMeeting) => boolean;
+	/** Flip the note's "Ignore my microphone" flag (transcription only). */
+	onToggleIgnoreMic?: (m: AgendaMeeting) => void;
 }
 
 export interface EventRowOptions {
@@ -244,6 +251,21 @@ export function populateMeetingMenu(
 				.setTitle(a.actions.transcribeMixed)
 				.setIcon("captions")
 				.onClick(() => handlers.onTranscribe(meeting, "mixed"))
+		);
+	}
+
+	// Per-meeting "Ignore my microphone" (for meetings joined from a room
+	// whose system already carries the user's voice). Checked when on. It only
+	// changes transcription — the mic is still recorded — so it's offered on
+	// any meeting with a note, before or after recording.
+	if (meeting.note && handlers.onToggleIgnoreMic && handlers.isIgnoringMic) {
+		const on = handlers.isIgnoringMic(meeting);
+		menu.addItem((item) =>
+			item
+				.setTitle(a.actions.ignoreMic)
+				.setIcon("mic-off")
+				.setChecked(on)
+				.onClick(() => handlers.onToggleIgnoreMic!(meeting))
 		);
 	}
 

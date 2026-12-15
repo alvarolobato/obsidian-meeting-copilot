@@ -1,0 +1,123 @@
+import { describe, expect, it } from "vitest";
+import {
+	applyIgnoreMic,
+	IGNORE_MIC_KEY,
+	isIgnoringMic,
+	planTakeTranscription,
+	type TakePlanInput,
+} from "./micPolicy";
+
+const base: TakePlanInput = {
+	recordingPath: "Meetings/Recordings/2026-12-15 Room.m4a",
+	themPath: "Meetings/Recordings/2026-12-15 Room.them.m4a",
+	themExists: true,
+	ignoreMic: false,
+	mode: "auto",
+	separationEnabled: true,
+};
+
+describe("isIgnoringMic", () => {
+	it("is true only for a literal true", () => {
+		expect(isIgnoringMic({ [IGNORE_MIC_KEY]: true })).toBe(true);
+		expect(isIgnoringMic({ [IGNORE_MIC_KEY]: "true" })).toBe(false);
+		expect(isIgnoringMic({ [IGNORE_MIC_KEY]: false })).toBe(false);
+		expect(isIgnoringMic({})).toBe(false);
+		expect(isIgnoringMic(undefined)).toBe(false);
+		expect(isIgnoringMic(null)).toBe(false);
+	});
+});
+
+describe("applyIgnoreMic", () => {
+	it("sets the key on and deletes it off (round-trips)", () => {
+		const fm: Record<string, unknown> = { title: "x" };
+		applyIgnoreMic(fm, true);
+		expect(fm[IGNORE_MIC_KEY]).toBe(true);
+		expect(isIgnoringMic(fm)).toBe(true);
+		applyIgnoreMic(fm, false);
+		expect(IGNORE_MIC_KEY in fm).toBe(false);
+		expect(fm).toEqual({ title: "x" });
+	});
+});
+
+describe("planTakeTranscription", () => {
+	it("flag off keeps the existing routing", () => {
+		expect(planTakeTranscription(base)).toEqual({
+			sourcePath: base.recordingPath,
+			diarize: true,
+			themOnly: false,
+			ignoreMicUnavailable: false,
+		});
+		expect(
+			planTakeTranscription({ ...base, separationEnabled: false }).diarize
+		).toBe(false);
+		expect(planTakeTranscription({ ...base, mode: "mixed" }).diarize).toBe(false);
+		expect(
+			planTakeTranscription({ ...base, mode: "diarized", separationEnabled: false })
+				.diarize
+		).toBe(true);
+	});
+
+	it("fresh take (auto) with the flag transcribes only the them sidecar", () => {
+		const plan = planTakeTranscription({ ...base, ignoreMic: true });
+		expect(plan).toEqual({
+			sourcePath: base.themPath,
+			diarize: false,
+			themOnly: true,
+			ignoreMicUnavailable: false,
+		});
+	});
+
+	// A manual re-transcribe (single take, or each take of a multi-take
+	// rebuild) forces "diarized" or "mixed". Both must honor the note's flag.
+	it.each(["diarized", "mixed"] as const)(
+		"manual re-transcribe (%s) honors the flag",
+		(mode) => {
+			const plan = planTakeTranscription({ ...base, ignoreMic: true, mode });
+			expect(plan.sourcePath).toBe(base.themPath);
+			expect(plan.themOnly).toBe(true);
+			expect(plan.diarize).toBe(false);
+		}
+	);
+
+	it("manual re-transcribe after turning the flag off brings the mic back", () => {
+		const plan = planTakeTranscription({ ...base, ignoreMic: false, mode: "diarized" });
+		expect(plan.sourcePath).toBe(base.recordingPath);
+		expect(plan.diarize).toBe(true);
+		expect(plan.themOnly).toBe(false);
+	});
+
+	it("falls back to the normal routing when there's no them sidecar", () => {
+		const plan = planTakeTranscription({
+			...base,
+			ignoreMic: true,
+			themExists: false,
+			mode: "mixed",
+		});
+		expect(plan).toEqual({
+			sourcePath: base.recordingPath,
+			diarize: false,
+			themOnly: false,
+			ignoreMicUnavailable: true,
+		});
+	});
+});
+
+describe("flag read from note frontmatter (what every re-transcribe reads)", () => {
+	it("reads the managed key from raw note text", async () => {
+		const { parseFrontmatter } = await import("../notes/frontmatter");
+		const on = "---\ntitle: Room\nignore_mic: true\n---\n# Room\n";
+		const off = "---\ntitle: Room\n---\n# Room\n";
+		expect(isIgnoringMic(parseFrontmatter(on))).toBe(true);
+		expect(isIgnoringMic(parseFrontmatter(off))).toBe(false);
+		// A manual re-transcribe of a take whose note carries the flag routes
+		// to the them sidecar in both forced modes.
+		for (const mode of ["diarized", "mixed"] as const) {
+			const plan = planTakeTranscription({
+				...base,
+				mode,
+				ignoreMic: isIgnoringMic(parseFrontmatter(on)),
+			});
+			expect(plan.sourcePath).toBe(base.themPath);
+		}
+	});
+});
