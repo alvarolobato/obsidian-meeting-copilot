@@ -127,8 +127,10 @@ export const en = {
 			"Re-transcribe the recording to update the existing transcript.",
 		ignoreMicNoTracks:
 			"This take has no separate meeting-audio track, so your microphone can't be left out — transcribing the joint track instead.",
-		ignoreMicMissingTrack:
-			"The meeting-audio track for this take couldn't be read, so it wasn't transcribed.",
+		ignoreMicUnreadableTrack:
+			"The meeting-audio track couldn't be read, so your microphone couldn't be left out — transcribing the joint track instead.",
+		ignoreMicEmpty:
+			"No speech found in the meeting audio. \"Ignore my microphone\" is on for this meeting, so your mic wasn't transcribed — turn it off and re-transcribe to include it.",
 		diarizationNoTracks:
 			"No separate speaker tracks were recorded for this meeting — transcribing the single joint track instead.",
 		metadataFixLabelOneOnOne: (name: string) => `your 1:1 with ${name}`,

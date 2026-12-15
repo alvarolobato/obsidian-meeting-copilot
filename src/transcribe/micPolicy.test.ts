@@ -17,9 +17,13 @@ const base: TakePlanInput = {
 };
 
 describe("isIgnoringMic", () => {
-	it("is true only for a literal true", () => {
+	it("accepts true / True / \"true\", nothing else", () => {
 		expect(isIgnoringMic({ [IGNORE_MIC_KEY]: true })).toBe(true);
-		expect(isIgnoringMic({ [IGNORE_MIC_KEY]: "true" })).toBe(false);
+		expect(isIgnoringMic({ [IGNORE_MIC_KEY]: "true" })).toBe(true);
+		expect(isIgnoringMic({ [IGNORE_MIC_KEY]: "True" })).toBe(true);
+		expect(isIgnoringMic({ [IGNORE_MIC_KEY]: " TRUE " })).toBe(true);
+		expect(isIgnoringMic({ [IGNORE_MIC_KEY]: "yes" })).toBe(false);
+		expect(isIgnoringMic({ [IGNORE_MIC_KEY]: 1 })).toBe(false);
 		expect(isIgnoringMic({ [IGNORE_MIC_KEY]: false })).toBe(false);
 		expect(isIgnoringMic({})).toBe(false);
 		expect(isIgnoringMic(undefined)).toBe(false);
@@ -107,6 +111,9 @@ describe("flag read from note frontmatter (what every re-transcribe reads)", () 
 		const { parseFrontmatter } = await import("../notes/frontmatter");
 		const on = "---\ntitle: Room\nignore_mic: true\n---\n# Room\n";
 		const off = "---\ntitle: Room\n---\n# Room\n";
+		// Hand-edited capitalised value: our raw parse keeps it a string,
+		// Obsidian's YAML makes it boolean — both must read as on.
+		expect(isIgnoringMic(parseFrontmatter("---\nignore_mic: True\n---\n"))).toBe(true);
 		expect(isIgnoringMic(parseFrontmatter(on))).toBe(true);
 		expect(isIgnoringMic(parseFrontmatter(off))).toBe(false);
 		// A manual re-transcribe of a take whose note carries the flag routes

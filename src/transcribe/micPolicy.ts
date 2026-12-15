@@ -22,7 +22,23 @@ export const IGNORE_MIC_KEY = "ignore_mic";
 export function isIgnoringMic(
 	fm: Record<string, unknown> | null | undefined
 ): boolean {
-	return fm?.[IGNORE_MIC_KEY] === true;
+	// Tolerant so the menu (Obsidian's YAML parse, where `True` is a boolean)
+	// and transcription (our raw-text parse, where it stays a string) agree on
+	// a hand-edited value: true / True / TRUE / "true" all count.
+	const v = fm?.[IGNORE_MIC_KEY];
+	if (v === true) return true;
+	return typeof v === "string" && v.trim().toLowerCase() === "true";
+}
+
+/**
+ * Toggles the flag inside a `processFrontMatter` callback and returns the new
+ * state. Reading and writing in the same callback keeps the toggle atomic
+ * (no stale read between a separate read and the write).
+ */
+export function toggleIgnoreMicInFrontmatter(fm: Record<string, unknown>): boolean {
+	const next = !isIgnoringMic(fm);
+	applyIgnoreMic(fm, next);
+	return next;
 }
 
 /**
@@ -91,5 +107,70 @@ export function planTakeTranscription(input: TakePlanInput): TakePlan {
 		diarize,
 		themOnly: false,
 		ignoreMicUnavailable: input.ignoreMic && !input.themExists,
+	};
+}
+
+/** Why a take that asked to ignore the mic is still transcribed with it. */
+export type IgnoreMicFallback = "no-tracks" | "unreadable";
+
+export interface TakeSourceDeps<F extends { path: string }> {
+	/**
+	 * The owning note's flag. The caller reads it from the note it already
+	 * holds when it has one (the fresh path right after a stop), so a
+	 * metadata-cache lag on the just-written recording link can't hide it.
+	 */
+	readIgnoreMic: () => Promise<boolean>;
+	/** Disk-level existence check (no vault-index lag). */
+	exists: (path: string) => Promise<boolean>;
+	/** Resolves a path to a vault file; may time out on index lag (null). */
+	resolve: (path: string) => Promise<F | null>;
+}
+
+export interface TakeSource<F> {
+	plan: TakePlan;
+	/** The file to run the mixed (non-diarized) pass on — and every fallback. */
+	source: F;
+	/** Set when the flag is on but the mic couldn't be left out for this take. */
+	fallback: IgnoreMicFallback | null;
+}
+
+/**
+ * Plans a take and resolves the audio to transcribe. Never fails: a `.them`
+ * sidecar that exists on disk but can't be resolved to a vault file falls back
+ * to the normal routing (with `fallback: "unreadable"`) rather than aborting —
+ * a multi-take rebuild must not die on one take's index lag.
+ */
+export async function resolveTakeSource<F extends { path: string }>(
+	recording: F,
+	themPath: string,
+	mode: TranscribeModeLike,
+	separationEnabled: boolean,
+	deps: TakeSourceDeps<F>
+): Promise<TakeSource<F>> {
+	const ignoreMic = await deps.readIgnoreMic();
+	const themExists = ignoreMic ? await deps.exists(themPath) : false;
+	const plan = planTakeTranscription({
+		recordingPath: recording.path,
+		themPath,
+		themExists,
+		ignoreMic,
+		mode,
+		separationEnabled,
+	});
+	if (plan.ignoreMicUnavailable) return { plan, source: recording, fallback: "no-tracks" };
+	if (!plan.themOnly) return { plan, source: recording, fallback: null };
+	const them = await deps.resolve(plan.sourcePath);
+	if (them) return { plan, source: them, fallback: null };
+	return {
+		plan: planTakeTranscription({
+			recordingPath: recording.path,
+			themPath,
+			themExists: false,
+			ignoreMic: false,
+			mode,
+			separationEnabled,
+		}),
+		source: recording,
+		fallback: "unreadable",
 	};
 }

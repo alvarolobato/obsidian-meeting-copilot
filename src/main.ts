@@ -204,9 +204,9 @@ import {
     sidecarPathsFor,
 } from "./transcribe/sidecar";
 import {
-    applyIgnoreMic,
     isIgnoringMic,
-    planTakeTranscription,
+    resolveTakeSource,
+    toggleIgnoreMicInFrontmatter,
 } from "./transcribe/micPolicy";
 import { preferWindows, pregateSources, type SpeechWindows } from "./transcribe/diarize";
 import { computeSpeechWindows } from "./transcribe/vadWindows";
@@ -310,7 +310,15 @@ type TranscribeMode = "auto" | "diarized" | "mixed";
  */
 type TranscribeTakeResult =
     | { kind: "text"; text: string }
-    | { kind: "empty" }
+    | {
+          kind: "empty";
+          /**
+           * Only the `.them` track was transcribed ("Ignore my microphone").
+           * Silence there says nothing about the mic, so the fresh path must
+           * not auto-discard the recording (and its `.me` sidecar).
+           */
+          themOnly?: boolean;
+      }
     | { kind: "partial" }
     | { kind: "error"; message: string };
 
@@ -5548,7 +5556,9 @@ export default class SystemRecordingPlugin extends Plugin {
             await this.rebuildTranscriptFromTakes(m.note, linkCount, mode);
             return;
         }
-        await this.launchTranscriber(m.recording, mode);
+        await this.launchTranscriber(m.recording, mode, {
+            note: m.note ?? undefined,
+        });
     }
 
     /** How many recordings a note's `recording` frontmatter links (array-aware). */
@@ -6050,9 +6060,9 @@ export default class SystemRecordingPlugin extends Plugin {
      * own — when the note already has a transcript, the notice says how.
      */
     private async toggleIgnoreMic(note: TFile): Promise<void> {
-        const next = !(await this.noteHasIgnoreMic(note));
+        let next = false;
         await this.app.fileManager.processFrontMatter(note, (fm) => {
-            applyIgnoreMic(fm as Record<string, unknown>, next);
+            next = toggleIgnoreMicInFrontmatter(fm as Record<string, unknown>);
         });
         mcLog("transcribe", "ignore-mic toggled", { note: note.path, on: next });
         const hasTranscript = this.noteHasSavedTranscript(note);
@@ -6146,7 +6156,8 @@ export default class SystemRecordingPlugin extends Plugin {
                     label,
                     mode,
                     signal,
-                    fresh
+                    fresh,
+                    opts.note ?? null
                 );
             },
         });
@@ -6202,7 +6213,21 @@ export default class SystemRecordingPlugin extends Plugin {
         recording: TFile,
         label: string,
         mode: TranscribeMode,
-        signal: AbortSignal
+        signal: AbortSignal,
+        take: {
+            /**
+             * The owning note when the caller already has it (fresh path,
+             * rebuild): read the ignore-mic flag from it instead of looking
+             * the note up via the recording link, which the metadata cache
+             * may not have indexed yet right after a stop (#note-race).
+             */
+            note?: TFile | null;
+            /**
+             * Shared across the takes of one rebuild so the "can't leave the
+             * mic out" notice shows once, not per take.
+             */
+            notices?: { ignoreMicFallbackShown: boolean };
+        } = {}
     ): Promise<TranscribeTakeResult> {
         // Single-owner progress: only the running job writes to the shared bar,
         // labelled with the meeting name (and any queued-behind count).
@@ -6247,34 +6272,33 @@ export default class SystemRecordingPlugin extends Plugin {
             // fresh on every take so a toggle applies to the very next fresh,
             // manual or multi-take transcription) overrides this: with a
             // `.them` sidecar on disk it transcribes system audio alone.
-            const ignoreMic = await this.noteIgnoresMic(recording);
-            const themPath = sidecarPathsFor(recording.path).them;
-            const plan = planTakeTranscription({
-                recordingPath: recording.path,
-                themPath,
-                themExists: ignoreMic
-                    ? await this.app.vault.adapter.exists(themPath)
-                    : false,
-                ignoreMic,
+            const { plan, source, fallback } = await resolveTakeSource(
+                recording,
+                sidecarPathsFor(recording.path).them,
                 mode,
-                separationEnabled:
-                    mode === "auto" ? this.shouldSeparateSpeakers() : false,
-            });
-            if (plan.ignoreMicUnavailable) {
+                mode === "auto" ? this.shouldSeparateSpeakers() : false,
+                {
+                    readIgnoreMic: () =>
+                        take.note
+                            ? this.noteHasIgnoreMic(take.note)
+                            : this.noteIgnoresMic(recording),
+                    exists: (path) => this.app.vault.adapter.exists(path),
+                    resolve: (path) => this.resolveExistingFile(path),
+                }
+            );
+            if (fallback) {
                 mcLog("transcribe", "ignore-mic unavailable", {
                     recording: recording.path,
-                    reason: "no them sidecar",
+                    reason: fallback,
                 });
-                new Notice(t().notices.ignoreMicNoTracks);
-            }
-            const source = plan.themOnly
-                ? await this.resolveExistingFile(plan.sourcePath)
-                : recording;
-            if (!source) {
-                return {
-                    kind: "error",
-                    message: t().notices.ignoreMicMissingTrack,
-                };
+                if (!take.notices?.ignoreMicFallbackShown) {
+                    new Notice(
+                        fallback === "no-tracks"
+                            ? t().notices.ignoreMicNoTracks
+                            : t().notices.ignoreMicUnreadableTrack
+                    );
+                    if (take.notices) take.notices.ignoreMicFallbackShown = true;
+                }
             }
             if (plan.themOnly) {
                 mcLog("transcribe", "ignore-mic: them only", {
@@ -6295,7 +6319,7 @@ export default class SystemRecordingPlugin extends Plugin {
                     ? await this.tryDiarizedTranscribe(
                           recording,
                           // Already told the user there are no separate tracks.
-                          mode === "diarized" && !plan.ignoreMicUnavailable,
+                          mode === "diarized" && fallback === null,
                           backend,
                           onProgress,
                           signal
@@ -6418,7 +6442,7 @@ export default class SystemRecordingPlugin extends Plugin {
                     rawLen: rawText.length,
                     strippedLen: text.length,
                 });
-                return { kind: "empty" };
+                return { kind: "empty", themOnly: plan.themOnly };
             }
             // A partial/failed run comes back as a marker-prefixed string
             // (not clean transcript text), so don't insert it as the transcript.
@@ -6468,9 +6492,25 @@ export default class SystemRecordingPlugin extends Plugin {
         label: string,
         mode: TranscribeMode,
         signal: AbortSignal,
-        fresh = false
+        fresh = false,
+        note: TFile | null = null
     ): Promise<{ note: TFile; transcript: string } | null> {
-        const res = await this.transcribeTakeToText(recording, label, mode, signal);
+        const res = await this.transcribeTakeToText(recording, label, mode, signal, {
+            note,
+        });
+        if (res.kind === "empty" && res.themOnly) {
+            // Only the meeting-audio track was transcribed and it was silent.
+            // That says nothing about the mic (still on disk in `.me`), so
+            // never auto-discard here — tell the user why it came back empty.
+            mcLog("recorder", "keep empty transcript", {
+                recording: recording.path,
+                fresh,
+                reason: "ignore-mic them-only",
+            });
+            new Notice(t().notices.ignoreMicEmpty);
+            if (!this.recorder.isRecording) this.clearActionStatus();
+            return null;
+        }
         if (res.kind === "empty") {
             // A fresh recording with no speech is the "started before anyone
             // joined" throwaway — discard it (audio + link) so the meeting
@@ -6579,6 +6619,7 @@ export default class SystemRecordingPlugin extends Plugin {
         const label = this.meetingNoteLabel(note);
         const segments: string[] = [];
         let allText = true;
+        const takeNotices = { ignoreMicFallbackShown: false };
         try {
             for (const take of takes) {
                 if (this.taskQueue.snapshot().running) {
@@ -6596,7 +6637,8 @@ export default class SystemRecordingPlugin extends Plugin {
                             take,
                             label,
                             mode,
-                            signal
+                            signal,
+                            { note, notices: takeNotices }
                         );
                     },
                 });
@@ -6614,6 +6656,8 @@ export default class SystemRecordingPlugin extends Plugin {
                     new Notice(t().notices.transcribePartial);
                 else if (res?.kind === "error")
                     new Notice(t().notices.transcribeError(res.message));
+                else if (res?.kind === "empty" && res.themOnly)
+                    new Notice(t().notices.ignoreMicEmpty);
                 else new Notice(t().notices.transcribeEmpty);
             }
         } catch (e) {
@@ -7764,6 +7808,7 @@ export default class SystemRecordingPlugin extends Plugin {
                     // launchTranscriber enqueues the dependent enrichment itself.
                     await this.launchTranscriber(recording, "auto", {
                         enrichAfter: true,
+                        note: file,
                     });
                 }
                 return;
