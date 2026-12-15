@@ -12,6 +12,7 @@ export const en = {
 		stopRecording: "Stop recording",
 		authenticateCalendar: "Authenticate calendar",
 		toggleCalendarAutoRecording: "Toggle calendar auto-recording",
+		toggleIgnoreMic: "Toggle ignore my microphone for this meeting",
 		openAgenda: "Open meeting agenda",
 		openDashboard: "Open meetings dashboard",
 		enrichNote: "Enrich meeting note (AI)",
@@ -118,6 +119,20 @@ export const en = {
 			"Set the AI endpoint (base URL + API key) in settings before transcribing.",
 		diarizationNoTimestamps:
 			"Speaker separation was skipped: the endpoint returned no timestamps this time. Run 'Load models' to re-check.",
+		ignoreMicOn:
+			"Ignoring your microphone for this meeting: transcripts will use only the meeting audio (handy when you joined from a room). Your mic is still recorded, so you can turn this off any time. It applies to any transcription that starts from now on, including ones already queued; takes recorded without a separate meeting-audio track still include the mic.",
+		ignoreMicOff:
+			"Your microphone is included again in this meeting's transcripts, from the next transcription that starts (including ones already queued).",
+		ignoreMicToggleFailed: (error: string) =>
+			`Couldn't change "Ignore my microphone" for this meeting: ${error}`,
+		ignoreMicRetranscribeHint:
+			"Re-transcribe the recording to update the existing transcript.",
+		ignoreMicNoTracks:
+			"This take has no separate meeting-audio track, so your microphone can't be left out — transcribing the joint track instead.",
+		ignoreMicUnreadableTrack:
+			"The meeting-audio track couldn't be read, so your microphone couldn't be left out — transcribing the joint track instead.",
+		ignoreMicEmpty:
+			"No speech found in the meeting audio. \"Ignore my microphone\" is on for this meeting, so your mic wasn't transcribed — turn it off and re-transcribe to include it.",
 		diarizationNoTracks:
 			"No separate speaker tracks were recorded for this meeting — transcribing the single joint track instead.",
 		metadataFixLabelOneOnOne: (name: string) => `your 1:1 with ${name}`,
@@ -287,6 +302,7 @@ export const en = {
 			transcribe: "Transcribe recording",
 			transcribeDiarized: "Transcribe with speaker separation",
 			transcribeMixed: "Transcribe without speaker separation",
+			ignoreMic: "Ignore my microphone",
 			importTranscript: "Import transcript",
 			enrich: "Enrich with AI",
 			skipToday: "Hide for today",
