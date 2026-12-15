@@ -537,7 +537,12 @@ final class AudioMixer: @unchecked Sendable {
     /// the temp files into the final output in fixed-size chunks. Returns the
     /// recording duration in seconds. Throws instead of silently returning so
     /// main.swift can report a real error status (issue #10).
-    func finalize() throws -> Double {
+    /// - Parameter beforeDeletingInputs: runs once the mix and sidecars are
+    ///   fully written and before any raw input is deleted — the durable
+    ///   session's "mix complete" commit point (see `writeMixComplete`), so an
+    ///   interruption during input cleanup resumes from the finished mix
+    ///   instead of re-mixing partial inputs.
+    func finalize(beforeDeletingInputs: (() -> Void)? = nil) throws -> Double {
         closeStream(systemStream)
         closeStream(micStream)
 
@@ -560,6 +565,8 @@ final class AudioMixer: @unchecked Sendable {
         if split {
             writeSplitSidecars()
         }
+
+        beforeDeletingInputs?()
 
         // Cleanup temp files — only the ones actually consumed: an unreadable
         // stream in recovery mode is the user's audio, not ours to delete.

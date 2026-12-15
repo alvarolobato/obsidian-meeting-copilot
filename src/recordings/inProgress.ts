@@ -26,6 +26,8 @@ export const SESSION_RESULT = "result.json";
 export const SESSION_CLAIM = "claim.json";
 export const SESSION_TRANSCRIBED = "transcribed.json";
 export const SESSION_FAILED = "failed.json";
+/** Helper's commit point between mixing and deleting raw inputs. */
+export const SESSION_MIX_COMPLETE = "mix-complete.json";
 /** Raw per-stream PCM temps; must match AudioMixer.workDir*StreamName. */
 export const SESSION_STREAMS = ["system.wav", "mic.wav"] as const;
 
@@ -310,6 +312,11 @@ export type SessionAction =
 	| { kind: "recover" }
 	/** Dead helper left a finished mix it never moved into the vault. */
 	| { kind: "move-mix"; mixFile: string }
+	/**
+	 * Transcribed, but a partial recovery left unreadable raw streams: keep
+	 * those for the user (never re-transcribe, never delete them).
+	 */
+	| { kind: "keep-partial"; unreadable: string[] }
 	/** Fully handled already, or nothing salvageable: remove. */
 	| { kind: "discard"; reason: "done" | "empty" | "invalid-stale" };
 
@@ -320,6 +327,11 @@ export interface SessionSnapshot {
 	rawStreamBytes: number;
 	/** An unmoved mix (`recording.<ext>` / `recovered.<ext>`) left in the folder. */
 	mixFile: string | null;
+	/**
+	 * The mix named by the helper's `mix-complete.json` (finished mix +
+	 * sidecars; raw inputs may be partly deleted), when it still exists.
+	 */
+	completedMix: string | null;
 	helperAlive: boolean;
 	/** Whether the finished file named by `result` still exists. */
 	resultFileExists: boolean;
@@ -356,7 +368,12 @@ export function planSessionAction(
 	if (snap.claimedElsewhere) return { kind: "skip", reason: "claimed" };
 	// Failed/partial recoveries are kept for the user (notified once).
 	if (snap.failure) return { kind: "skip", reason: "failed" };
-	if (snap.transcribed) return { kind: "discard", reason: "done" };
+	if (snap.transcribed) {
+		const unreadable = snap.result?.unreadable ?? [];
+		return unreadable.length
+			? { kind: "keep-partial", unreadable }
+			: { kind: "discard", reason: "done" };
+	}
 	if (snap.result && snap.resultFileExists) {
 		return {
 			kind: "adopt",
@@ -365,6 +382,10 @@ export function planSessionAction(
 		};
 	}
 	if (snap.helperAlive) return { kind: "wait" };
+	// A completed mix wins over leftover raw bytes: those may be half-deleted
+	// inputs (or a partial recovery's unreadable stream), and re-mixing them
+	// would replace a finished take with a worse one.
+	if (snap.completedMix) return { kind: "move-mix", mixFile: snap.completedMix };
 	if (snap.rawStreamBytes > MIN_AUDIO_BYTES) return { kind: "recover" };
 	if (snap.mixFile) return { kind: "move-mix", mixFile: snap.mixFile };
 	// The helper finished but the result marker was lost (or never written by

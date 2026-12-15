@@ -178,6 +178,7 @@ describe("planSessionAction", () => {
 		result: null,
 		rawStreamBytes: 0,
 		mixFile: null,
+		completedMix: null,
 		helperAlive: false,
 		resultFileExists: false,
 		recordingExists: false,
@@ -215,6 +216,21 @@ describe("planSessionAction", () => {
 		expect(
 			planSessionAction(snap({ transcribed: true, result, resultFileExists: true }), "/vault")
 		).toEqual({ kind: "discard", reason: "done" });
+	});
+
+	it("keeps a partial recovery's unreadable audio even once transcribed", () => {
+		expect(
+			planSessionAction(
+				snap({ transcribed: true, result: { ...result, unreadable: ["/w/mic.wav"] }, resultFileExists: true }),
+				"/vault"
+			)
+		).toEqual({ kind: "keep-partial", unreadable: ["/w/mic.wav"] });
+	});
+
+	it("moves a completed mix rather than re-mixing leftover (possibly half-deleted) inputs", () => {
+		expect(
+			planSessionAction(snap({ completedMix: "/w/recovered.m4a", rawStreamBytes: 10_000_000 }), "/vault")
+		).toEqual({ kind: "move-mix", mixFile: "/w/recovered.m4a" });
 	});
 
 	it("adopts a finished take whose file exists, even if the helper pid looks alive", () => {

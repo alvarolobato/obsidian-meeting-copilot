@@ -101,6 +101,16 @@ describe("InProgressSessions", () => {
 		expect(store.snapshot(dir, self).failure?.message).toBe("partial recovery");
 	});
 
+	it("reads the helper's mix-complete marker (only for a mix inside the folder)", () => {
+		const dir = store.create("100-abc", manifest);
+		fs.writeFileSync(path.join(dir, "mix-complete.json"), JSON.stringify({ mix: "recovered.m4a" }));
+		expect(store.snapshot(dir, self).completedMix).toBeNull(); // mix not there
+		fs.writeFileSync(path.join(dir, "recovered.m4a"), "x");
+		expect(store.snapshot(dir, self).completedMix).toBe(path.join(dir, "recovered.m4a"));
+		fs.writeFileSync(path.join(dir, "mix-complete.json"), JSON.stringify({ mix: "../escape.m4a" }));
+		expect(store.snapshot(dir, self).completedMix).toBeNull();
+	});
+
 	it("updates the manifest (note renamed mid-recording)", () => {
 		const dir = store.create("100-abc", manifest);
 		store.updateManifest(dir, (m) => (m.notePath === "Meetings/a.md" ? { ...m, notePath: "Meetings/b.md" } : m));

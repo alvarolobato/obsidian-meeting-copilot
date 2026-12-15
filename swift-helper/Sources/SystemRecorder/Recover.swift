@@ -14,9 +14,11 @@ import Darwin
 /// emits one `stopped` (or `error`) status line. Never returns.
 ///
 /// Safety properties:
-/// - One `recover` per work dir at a time (`recover.lock`, O_EXCL with the
-///   holder's pid; a stale lock from a dead/foreign pid is taken over). A
-///   second run reports `{"status":"error","code":"busy"}`.
+/// - One `recover` per work dir at a time: an exclusive `flock` on
+///   `recover.lock`, held for the whole run and released by the kernel when
+///   the process exits. A second run reports `{"status":"error","code":"busy"}`.
+/// - A session whose mix already completed (`mix-complete.json`) is refused
+///   (`code: mix-complete`): it is finished by moving that mix.
 /// - Raw streams are only deleted after a successful mix (by finalize), and
 ///   only the ones actually consumed. If the move into the vault then fails,
 ///   the finished mix (+ sidecars) stays in the work dir and its path is
@@ -51,15 +53,23 @@ func runRecover(_ args: [String]) -> Never {
     }
     guard let workDir, let output, !output.isEmpty else { fail(usage) }
 
-    let lockURL = workDir.appendingPathComponent("recover.lock")
-    guard acquireRecoverLock(lockURL) else {
+    // Kernel-held exclusive lock on a stable file, kept for the whole run and
+    // never unlinked: the kernel drops it when this process exits however it
+    // exits, so there is no stale-lock judgement to race on.
+    let lockFD = open(workDir.appendingPathComponent("recover.lock").path, O_RDWR | O_CREAT, 0o644)
+    guard lockFD >= 0, flock(lockFD, LOCK_EX | LOCK_NB) == 0 else {
         emitJSON(["status": "error", "code": "busy", "message": "Another recovery is already running for this recording"])
         exit(3)
     }
     func finish(_ dict: [String: Any], code: Int32) -> Never {
-        try? FileManager.default.removeItem(at: lockURL)
         emitJSON(dict)
         exit(code)
+    }
+    // A session whose mix already completed is resumed by moving that mix
+    // (the plugin's move-mix path), never by re-mixing its inputs, which may
+    // be partly deleted. Refuse rather than overwrite it.
+    if FileManager.default.fileExists(atPath: workDir.appendingPathComponent(mixCompleteMarkerName).path) {
+        finish(["status": "error", "code": "mix-complete", "message": "This recording's mix is already complete; move it instead of recovering"], code: 4)
     }
 
     let systemURL = workDir.appendingPathComponent(AudioMixer.workDirSystemStreamName)
@@ -73,7 +83,9 @@ func runRecover(_ args: [String]) -> Never {
             recoveringSystem: systemURL, mic: micURL,
             outputURL: mixURL, format: format, split: split
         )
-        duration = try mixer.finalize()
+        duration = try mixer.finalize(beforeDeletingInputs: {
+            writeMixComplete(workDir: workDir, mix: mixURL)
+        })
     } catch {
         // Mixing failed: finalize only deletes the raw temps on success, so
         // they are intact. Drop the partial mix.
@@ -115,37 +127,4 @@ func runRecover(_ args: [String]) -> Never {
     }
     writeSessionResult(workDir: workDir, stopped)
     finish(stopped, code: 0)
-}
-
-/// O_EXCL lock holding our pid. A lock whose pid is dead, or is not a
-/// recorder helper (pid reuse), is stale and taken over.
-private func acquireRecoverLock(_ url: URL) -> Bool {
-    let me = getpid()
-    for _ in 0..<2 {
-        let fd = open(url.path, O_WRONLY | O_CREAT | O_EXCL, 0o644)
-        if fd >= 0 {
-            let text = "\(me)\n"
-            _ = text.withCString { write(fd, $0, strlen($0)) }
-            close(fd)
-            return true
-        }
-        guard errno == EEXIST else { return false }
-        if let raw = try? String(contentsOf: url, encoding: .utf8),
-           let pid = Int32(raw.trimmingCharacters(in: .whitespacesAndNewlines)),
-           pid > 0, pid != me, isLiveRecorderProcess(pid) {
-            return false
-        }
-        try? FileManager.default.removeItem(at: url)
-    }
-    return false
-}
-
-/// Whether `pid` is alive and runs the same executable as this process.
-private func isLiveRecorderProcess(_ pid: Int32) -> Bool {
-    guard kill(pid, 0) == 0 || errno == EPERM else { return false }
-    var buf = [CChar](repeating: 0, count: 4096)
-    guard proc_pidpath(pid, &buf, UInt32(buf.count)) > 0 else { return false }
-    let theirs = URL(fileURLWithPath: String(cString: buf)).lastPathComponent
-    let mine = URL(fileURLWithPath: CommandLine.arguments[0]).lastPathComponent
-    return theirs == mine
 }

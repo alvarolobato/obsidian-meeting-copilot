@@ -11,6 +11,7 @@ import {
 	SESSION_CLAIM,
 	SESSION_FAILED,
 	SESSION_MANIFEST,
+	SESSION_MIX_COMPLETE,
 	SESSION_RESULT,
 	SESSION_STREAMS,
 	SESSION_TRANSCRIBED,
@@ -136,6 +137,19 @@ export class InProgressSessions {
 				if (fs.existsSync(mix)) mixFile = mix;
 			}
 		}
+		let completedMix: string | null = null;
+		const marker = readJson(nodePath.join(dir, SESSION_MIX_COMPLETE), (raw) => {
+			try {
+				const v = JSON.parse(raw) as { mix?: unknown };
+				return typeof v.mix === "string" ? v.mix : null;
+			} catch {
+				return null;
+			}
+		});
+		if (marker && !marker.includes("/") && !marker.includes("..")) {
+			const p = nodePath.join(dir, marker);
+			if (fs.existsSync(p)) completedMix = p;
+		}
 		const claim = this.readClaim(dir);
 		let ageMs = 0;
 		try {
@@ -148,6 +162,7 @@ export class InProgressSessions {
 			result,
 			rawStreamBytes,
 			mixFile,
+			completedMix,
 			helperAlive: manifest ? isHelperAlive(manifest, dir, this.deps(self)) : false,
 			resultFileExists: result ? fs.existsSync(result.file) : false,
 			recordingExists: manifest

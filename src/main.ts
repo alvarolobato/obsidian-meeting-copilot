@@ -7546,13 +7546,21 @@ export default class SystemRecordingPlugin extends Plugin {
                     case "discard":
                         this.sessions.remove(dir);
                         break;
+                    case "keep-partial":
+                        // Transcript committed, failure marker not yet written
+                        // (interrupted in between): keep the unreadable audio.
+                        this.sessions.pruneExcept(dir, action.unreadable);
+                        this.failSession(dir, "partial recovery", dir);
+                        break;
                     case "adopt": {
                         if (!manifest || !this.sessions.claim(dir, self)) {
                             again = true;
                             break;
                         }
                         const rel = vaultRelative(vaultBasePath, action.resultFile);
-                        await this.adoptRecoveredTake(dir, manifest, rel ?? action.resultFile, rel !== null, action.unreadable);
+                        if (!(await this.adoptRecoveredTake(dir, manifest, rel ?? action.resultFile, rel !== null, action.unreadable))) {
+                            again = true;
+                        }
                         break;
                     }
                     case "recover":
@@ -7564,7 +7572,9 @@ export default class SystemRecordingPlugin extends Plugin {
                         const res = await this.rebuildInterruptedTake(dir, manifest, action);
                         if (this.shuttingDown) return;
                         if (res.kind === "ok") {
-                            await this.adoptRecoveredTake(dir, manifest, res.path, true, res.unreadable);
+                            if (!(await this.adoptRecoveredTake(dir, manifest, res.path, true, res.unreadable))) {
+                                again = true;
+                            }
                         } else if (res.kind === "busy") {
                             this.sessions.release(dir, self);
                             again = true;
@@ -7702,6 +7712,9 @@ export default class SystemRecordingPlugin extends Plugin {
                 return { kind: "ok", path: target, unreadable: [] };
             }
             const binaryPath = await this.ensureHelperRuntime();
+            // Unloaded while provisioning: abandonRecoveries() already ran, so
+            // spawning now would orphan a child and touch a successor's claim.
+            if (this.shuttingDown) return { kind: "busy" };
             this.sessions.repairStreams(dir);
             const run = runRecover(binaryPath, {
                 workDir: dir,
@@ -7716,7 +7729,9 @@ export default class SystemRecordingPlugin extends Plugin {
             if (status.status === "stopped") {
                 return { kind: "ok", path: target, unreadable: status.unreadable ?? [] };
             }
-            if (status.code === "busy") return { kind: "busy" };
+            // busy: another recover holds the folder. mix-complete: the mix
+            // finished after all; the next scan moves it instead.
+            if (status.code === "busy" || status.code === "mix-complete") return { kind: "busy" };
             mcLog("recorder", "recover failed", { dir, message: status.message });
             // The helper keeps raw streams on a mix failure, and a finished
             // mix it couldn't move stays in the folder: either way, the audio
@@ -7770,8 +7785,7 @@ export default class SystemRecordingPlugin extends Plugin {
         recordingPath: string,
         inVault: boolean,
         unreadable: string[]
-    ): Promise<void> {
-        this.ownedSessions.add(dir);
+    ): Promise<boolean> {
         const finish = (outcome: TranscribeOutcome | "linked"): void => {
             if (unreadable.length && !(outcome === "cancelled" && this.shuttingDown)) {
                 this.ownedSessions.delete(dir);
@@ -7782,10 +7796,17 @@ export default class SystemRecordingPlugin extends Plugin {
             this.settleSession(dir, outcome);
         };
         const note = inVault ? this.resolveRecoveredNote(manifest) : null;
+        if (!note && inVault && !this.metadataIndexComplete()) {
+            // The note may exist with its frontmatter not indexed yet (scan
+            // soon after startup): retry later instead of giving up on it.
+            this.sessions.release(dir, this.sessionSelf());
+            return false;
+        }
+        this.ownedSessions.add(dir);
         if (!note) {
             new Notice(t().notices.recoveredNoNote(recordingPath), 0);
             finish("linked");
-            return;
+            return true;
         }
         try {
             await linkRecording(this.app, note, recordingPath);
@@ -7799,13 +7820,13 @@ export default class SystemRecordingPlugin extends Plugin {
             // resumes from the session folder (linking is idempotent).
             this.ownedSessions.delete(dir);
             this.sessions.release(dir, this.sessionSelf());
-            return;
+            return true;
         }
         this.agendaEvents.emit("changed", undefined);
         new Notice(t().notices.recoveredRecording(note.basename), 10_000);
         if (!this.settings.autoTranscribe) {
             finish("linked");
-            return;
+            return true;
         }
         const ac = new AbortController();
         this.cancelPendingAutoTranscribe(recordingPath);
@@ -7826,6 +7847,16 @@ export default class SystemRecordingPlugin extends Plugin {
                 return "done";
             })
             .then((outcome) => finish(outcome));
+        return true;
+    }
+
+    /**
+     * Whether every markdown file has a metadata-cache entry: until then a
+     * frontmatter lookup (event_id) can miss a note that does exist.
+     */
+    private metadataIndexComplete(): boolean {
+        const cache = this.app.metadataCache;
+        return this.app.vault.getMarkdownFiles().every((f) => cache.getFileCache(f) !== null);
     }
 
     private resetRecordingUi() {

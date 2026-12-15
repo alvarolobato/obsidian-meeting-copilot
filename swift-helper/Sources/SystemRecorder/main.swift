@@ -52,6 +52,26 @@ private func writeIgnoringErrors(_ fd: Int32, _ text: String) {
     }
 }
 
+/// Name of the "mix complete" marker in a durable session work dir.
+let mixCompleteMarkerName = "mix-complete.json"
+
+/// Commit point between mixing and deleting the raw inputs: names the
+/// finished mix (its sidecars follow by naming convention). Written
+/// atomically; a session carrying it is resumed by moving that mix, never by
+/// re-mixing (possibly half-deleted) inputs.
+func writeMixComplete(workDir: URL?, mix: URL) {
+    guard let workDir,
+          let data = try? JSONSerialization.data(withJSONObject: ["mix": mix.lastPathComponent]) else { return }
+    let tmp = workDir.appendingPathComponent(mixCompleteMarkerName + ".tmp")
+    let dest = workDir.appendingPathComponent(mixCompleteMarkerName)
+    do {
+        try data.write(to: tmp)
+        _ = try FileManager.default.replaceItemAt(dest, withItemAt: tmp)
+    } catch {
+        try? data.write(to: dest)
+    }
+}
+
 /// Atomically writes `result.json` into a durable session work dir once the
 /// recording reached its final path, so a plugin that was not around to read
 /// the "stopped" status line (quit/crash/reload) can adopt the take on its
@@ -377,7 +397,9 @@ if #available(macOS 13.0, *) {
             await captureManager.stopCapture()
 
             do {
-                let duration = try mixer.finalize()
+                let duration = try mixer.finalize(beforeDeletingInputs: {
+                    writeMixComplete(workDir: workDirURL, mix: tempOutputURL)
+                })
 
                 // Move temp file to final destination
                 let finalURL = URL(fileURLWithPath: finalOutputPath)
