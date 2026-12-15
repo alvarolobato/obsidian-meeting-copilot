@@ -7,7 +7,7 @@
 	"scripts": {
 		"dev": "node esbuild.config.mjs",
 		"build": "tsc -noEmit -skipLibCheck && node esbuild.config.mjs production",
-		"build:swift": "cd swift-helper && swift build -c release",
+		"build:swift": "cd swift-helper && swift build -c release --build-system native",
 		"build:all": "npm run build:swift && npm run build",
 		"deploy:local": "node deploy-local.mjs",
 		"version": "TAG=$npm_package_version node scripts/sync-release-version.mjs && git add manifest.json versions.json",
