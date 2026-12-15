@@ -25,7 +25,16 @@ let package = Package(
         .executableTarget(
             name: "SystemRecorder",
             dependencies: ["WhisperFramework"],
-            path: "Sources/SystemRecorder"
+            path: "Sources/SystemRecorder",
+            // Newer SwiftPM toolchains (seen with Swift 6.4) no longer add the
+            // implicit `@loader_path` rpath to executables, so the shipped
+            // binary couldn't find the `whisper.framework` next to it and
+            // dyld aborted before main() — breaking recording, not just
+            // transcription. Add it explicitly; a duplicate rpath on older
+            // toolchains is harmless.
+            linkerSettings: [
+                .unsafeFlags(["-Xlinker", "-rpath", "-Xlinker", "@loader_path"]),
+            ]
         ),
         .binaryTarget(
             name: "WhisperFramework",
