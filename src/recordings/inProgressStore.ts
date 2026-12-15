@@ -181,11 +181,9 @@ export class InProgressSessions {
 			}
 		});
 		if (marker && !marker.mix.includes("/") && !marker.mix.includes("..")) {
+			completedUnreadable = marker.unreadable;
 			const p = nodePath.join(dir, marker.mix);
-			if (fs.existsSync(p)) {
-				completedMix = p;
-				completedUnreadable = marker.unreadable;
-			}
+			if (fs.existsSync(p)) completedMix = p;
 		}
 		const claim = this.readClaim(dir);
 		let ageMs = 0;

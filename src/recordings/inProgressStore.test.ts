@@ -112,6 +112,10 @@ describe("InProgressSessions", () => {
 			JSON.stringify({ mix: "recovered.m4a", unreadable: [path.join(dir, "mic.wav")] })
 		);
 		expect(store.snapshot(dir, self).completedUnreadable).toEqual([path.join(dir, "mic.wav")]);
+		fs.rmSync(path.join(dir, "recovered.m4a"));
+		// Mix already moved away: the unreadable list survives.
+		expect(store.snapshot(dir, self).completedMix).toBeNull();
+		expect(store.snapshot(dir, self).completedUnreadable).toEqual([path.join(dir, "mic.wav")]);
 		fs.writeFileSync(path.join(dir, "mix-complete.json"), JSON.stringify({ mix: "../escape.m4a" }));
 		expect(store.snapshot(dir, self).completedMix).toBeNull();
 	});

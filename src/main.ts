@@ -6155,7 +6155,13 @@ export default class SystemRecordingPlugin extends Plugin {
         // manual trigger) — each would cost an API call and write.
         if (this.taskQueue.has(recording.path)) {
             new Notice(t().notices.transcribeInProgress);
-            return "skipped";
+            // Follow the run already in flight rather than report "skipped":
+            // a recovered take's session must only settle on that run's real
+            // outcome (kept if shutdown cuts it off).
+            while (this.taskQueue.has(recording.path) && !this.shuttingDown) {
+                await new Promise((r) => window.setTimeout(r, 1000));
+            }
+            return this.shuttingDown ? "cancelled" : "done";
         }
         const label = this.transcribeLabelFor(recording);
         // A run already occupies the single slot, so this one will wait; say so.
@@ -7574,8 +7580,12 @@ export default class SystemRecordingPlugin extends Plugin {
                             again = true;
                             break;
                         }
+                        // Owned from the claim on, so a note rename while we
+                        // work updates this session's manifest too.
+                        this.ownedSessions.add(dir);
                         const rel = vaultRelative(vaultBasePath, action.resultFile);
-                        if (!(await this.adoptRecoveredTake(dir, manifest, rel ?? action.resultFile, rel !== null, action.unreadable))) {
+                        if (!(await this.adoptRecoveredTake(dir, this.sessions.readManifest(dir) ?? manifest, rel ?? action.resultFile, rel !== null, action.unreadable))) {
+                            this.ownedSessions.delete(dir);
                             again = true;
                         }
                         break;
@@ -7586,13 +7596,19 @@ export default class SystemRecordingPlugin extends Plugin {
                             again = true;
                             break;
                         }
+                        // Owned from the claim on (see "adopt").
+                        this.ownedSessions.add(dir);
                         const res = await this.rebuildInterruptedTake(dir, manifest, action);
                         if (this.shuttingDown) return;
                         if (res.kind === "ok") {
-                            if (!(await this.adoptRecoveredTake(dir, manifest, res.path, true, res.unreadable))) {
+                            // Re-read: the note may have been renamed meanwhile.
+                            const current = this.sessions.readManifest(dir) ?? manifest;
+                            if (!(await this.adoptRecoveredTake(dir, current, res.path, true, res.unreadable))) {
+                                this.ownedSessions.delete(dir);
                                 again = true;
                             }
                         } else if (res.kind === "busy") {
+                            this.ownedSessions.delete(dir);
                             this.sessions.release(dir, self);
                             again = true;
                         } else {
@@ -7832,6 +7848,7 @@ export default class SystemRecordingPlugin extends Plugin {
             return false;
         }
         this.ownedSessions.add(dir);
+        if (inVault) this.resumeSidecarMoves(dir, manifest, recordingPath);
         if (!note) {
             new Notice(t().notices.recoveredNoNote(recordingPath), 0);
             finish("linked");
@@ -7881,6 +7898,33 @@ export default class SystemRecordingPlugin extends Plugin {
             })
             .then((outcome) => finish(outcome));
         return true;
+    }
+
+    /**
+     * Finishes sidecar moves an interrupted stop/recover/move-mix left behind:
+     * any `.me`/`.them`/`.speech.json` still next to a mix in the session
+     * folder is moved beside the take (unless one is already there), so the
+     * folder's later cleanup can't delete speaker-separated audio.
+     */
+    private resumeSidecarMoves(dir: string, manifest: SessionManifest, recordingPath: string): void {
+        const to = sidecarPathsFor(path.join(manifest.vaultBasePath, recordingPath));
+        for (const stem of ["recording", "recovered"]) {
+            const from = sidecarPathsFor(path.join(dir, `${stem}.${manifest.format}`));
+            for (const [a, b] of [
+                [from.me, to.me],
+                [from.them, to.them],
+                [from.speech, to.speech],
+            ] as const) {
+                try {
+                    if (fs.existsSync(a) && !fs.existsSync(b)) moveFileSync(a, b);
+                } catch (e) {
+                    mcLog("recorder", "could not resume sidecar move", {
+                        from: a,
+                        error: e instanceof Error ? e.message : String(e),
+                    });
+                }
+            }
+        }
     }
 
     /**

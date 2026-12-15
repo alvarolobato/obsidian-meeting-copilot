@@ -348,7 +348,10 @@ export interface SessionSnapshot {
 	 * sidecars; raw inputs may be partly deleted), when it still exists.
 	 */
 	completedMix: string | null;
-	/** Unreadable raw streams named by the mix-complete marker (partial recovery). */
+	/**
+	 * Unreadable raw streams named by the mix-complete marker (partial
+	 * recovery) — kept even after the mix itself was moved away.
+	 */
 	completedUnreadable: string[];
 	/** See {@link isHelperAlive}; "unknown" defers recovery without signalling. */
 	helperAlive: boolean | "unknown";
@@ -400,6 +403,17 @@ export function planSessionAction(
 	// only waited on.
 	if (snap.helperAlive === true) return { kind: "wait", signal: true };
 	if (snap.helperAlive === "unknown") return { kind: "wait", signal: false };
+	// The take already reached its (reserved, session-unique) vault path but
+	// the result marker didn't follow (interrupted right after the move):
+	// adopt it rather than re-mix leftovers — a partial recovery's unreadable
+	// stream would otherwise send it back to a recover that refuses to run.
+	if (snap.recordingExists) {
+		return {
+			kind: "adopt",
+			resultFile: nodePath.join(m.vaultBasePath, m.recordingPath),
+			unreadable: snap.completedUnreadable,
+		};
+	}
 	// A completed mix wins over leftover raw bytes: those may be half-deleted
 	// inputs (or a partial recovery's unreadable stream), and re-mixing them
 	// would replace a finished take with a worse one.
@@ -408,15 +422,6 @@ export function planSessionAction(
 	}
 	if (snap.rawStreamBytes > MIN_AUDIO_BYTES) return { kind: "recover" };
 	if (snap.mixFile) return { kind: "move-mix", mixFile: snap.mixFile, unreadable: [] };
-	// The helper finished but the result marker was lost (or never written by
-	// an older helper): the take is already at its vault path.
-	if (snap.recordingExists) {
-		return {
-			kind: "adopt",
-			resultFile: nodePath.join(m.vaultBasePath, m.recordingPath),
-			unreadable: [],
-		};
-	}
 	return { kind: "discard", reason: "empty" };
 }
 

@@ -290,6 +290,19 @@ describe("planSessionAction", () => {
 		});
 	});
 
+	it("adopts an already-moved partial recovery instead of re-running recover on its kept stream", () => {
+		expect(
+			planSessionAction(
+				snap({ recordingExists: true, rawStreamBytes: 10_000_000, completedUnreadable: ["/w/mic.wav"] }),
+				"/vault"
+			)
+		).toEqual({
+			kind: "adopt",
+			resultFile: "/vault/Meetings/Recordings/2026-12-15 0800 Day 2.m4a",
+			unreadable: ["/w/mic.wav"],
+		});
+	});
+
 	it("discards a session with nothing salvageable (header-only streams)", () => {
 		expect(planSessionAction(snap({ rawStreamBytes: 4096 }), "/vault")).toEqual({
 			kind: "discard",
