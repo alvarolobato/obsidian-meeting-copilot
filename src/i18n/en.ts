@@ -6,6 +6,7 @@ export const en = {
 		openDashboard: "Open meetings dashboard",
 		recordForMeeting: (title: string) => `Record for “${title}”`,
 		newAdhoc: "New ad-hoc meeting",
+		stoppingRecording: "Stopping recording… saving the audio",
 	},
 	// Ribbon mic-mute indicator, shown only while recording (#178).
 	micMute: {

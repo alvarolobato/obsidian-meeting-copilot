@@ -802,6 +802,10 @@ export default class SystemRecordingPlugin extends Plugin {
         this.recorder.onStopRequested = () => {
             this.micMute.dispose();
             this.micMuteRibbonEl?.addClass("system-recording-hidden");
+            // Finalizing can take a while on a long meeting: blink the record
+            // button until the helper reports `stopped` so the user can see
+            // the stop is in progress (and further clicks are ignored).
+            this.setRibbonStopping(true);
         };
         this.recorder.onError = (message: string) => {
             this.notifyRecordingError(message);
@@ -1190,6 +1194,10 @@ export default class SystemRecordingPlugin extends Plugin {
      * meeting, exactly as before.
      */
     private onRibbonClick(evt: MouseEvent): void {
+        // A stop is already finalizing (or its file is still being linked):
+        // the blinking button is the feedback; extra clicks must not queue a
+        // second stop or start a new meeting mid-wind-down.
+        if (this.isStopInProgress() || this.attaching) return;
         if (this.recorder.isRecording) {
             this.stopRecording();
             return;
@@ -7448,9 +7456,27 @@ export default class SystemRecordingPlugin extends Plugin {
                 this.ribbonIconEl.removeClass("is-recording");
             }
         }
+        // Any explicit recording/idle transition ends the "stopping" blink.
+        this.setRibbonStopping(false);
         this.micMuteRibbonEl?.toggleClass("system-recording-hidden", !recording);
         if (recording) this.micMute.render();
         else this.micMute.dispose();
+    }
+
+    /**
+     * Record button "stopping" state: solid red while recording, blinking
+     * (and click-blocked) from the stop request until the helper finishes.
+     */
+    private setRibbonStopping(stopping: boolean): void {
+        const el = this.ribbonIconEl;
+        if (!el) return;
+        if (el.hasClass("is-stopping") === stopping) return;
+        el.toggleClass("is-stopping", stopping);
+        el.setAttribute("aria-disabled", stopping ? "true" : "false");
+        setTooltip(
+            el,
+            stopping ? t().ribbon.stoppingRecording : t().ribbon.toggleRecording
+        );
     }
 
     /** Ribbon click / command: manual override to the opposite of what's shown (#178). */

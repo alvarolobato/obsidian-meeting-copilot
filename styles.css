@@ -186,12 +186,27 @@
     .mc-queue-popover-item.is-running .mc-queue-popover-icon svg {
         animation: none;
     }
+    /* No blink: a steady dimmed red still reads as "stopping". (`body`
+       raises specificity over the base rule declared later in the file.) */
+    body .side-dock-ribbon-action.is-recording.is-stopping,
+    body .clickable-icon.is-recording.is-stopping {
+        animation: none;
+        opacity: 0.5;
+    }
 }
 
+/* Record button: solid red while recording; blinks while the stop is
+   finalizing (which can take a while on a long meeting), when clicks are
+   ignored. */
 .side-dock-ribbon-action.is-recording,
 .clickable-icon.is-recording {
     color: var(--text-error);
-    animation: recording-pulse 1.5s ease-in-out infinite;
+}
+
+.side-dock-ribbon-action.is-recording.is-stopping,
+.clickable-icon.is-recording.is-stopping {
+    animation: recording-pulse 1s ease-in-out infinite;
+    cursor: progress;
 }
 
 /* Mic-mute indicator (#178): gray while the mic is recorded, red when muted. */
