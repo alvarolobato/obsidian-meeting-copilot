@@ -33,6 +33,12 @@ export interface RecorderStartOptions {
      * back to the default (the helper emits a non-fatal "warning" status).
      */
     inputDeviceUid?: string;
+    /**
+     * Durable session folder for the in-progress audio (`--work-dir`). Keeps
+     * the raw streams out of the OS temp folder, which macOS wipes at boot,
+     * and lets a later plugin load adopt or rebuild an interrupted take.
+     */
+    workDir?: string;
 }
 
 /** An input (microphone) device the user can pick, from the helper's `list-devices`. */
@@ -227,17 +233,7 @@ export class Recorder {
         this.sessionId = path.basename(outputPath);
         this.stopSignaled = false;
 
-        const spawnArgs = [
-            "start", "--output", outputPath,
-            "--stop-file", stopFile,
-        ];
-        // Keep --split first: an older helper only understands the positional
-        // --split at args[6] and ignores the rest.
-        if (opts?.split) spawnArgs.push("--split");
-        if (opts?.format) spawnArgs.push("--format", opts.format);
-        if (opts?.inputDeviceUid) {
-            spawnArgs.push("--input-device", opts.inputDeviceUid);
-        }
+        const spawnArgs = buildStartArgs(outputPath, stopFile, opts);
 
         log("spawning helper", {
             session: this.sessionId,
@@ -330,6 +326,11 @@ export class Recorder {
         });
     }
 
+    /** The running helper's pid, for the durable session manifest. */
+    get pid(): number | null {
+        return this.process?.pid ?? null;
+    }
+
     stop(): void {
         if (this.stopSignaled) {
             log("stop ignored: already signaled", { session: this.sessionId });
@@ -367,4 +368,86 @@ export class Recorder {
             log("stop ignored: not recording", { session: this.sessionId });
         }
     }
+}
+
+/**
+ * The helper's `start` argv. Exported for testing. Keep `--split` first: an
+ * older helper only understands the positional --split at args[6]. Newer
+ * flags go last; note the helper rejects unknown flags, so a plugin that
+ * passes `--work-dir` needs a helper from the same release (provisioning pins
+ * one per release).
+ */
+export function buildStartArgs(
+    outputPath: string,
+    stopFile: string,
+    opts?: RecorderStartOptions
+): string[] {
+    const args = ["start", "--output", outputPath, "--stop-file", stopFile];
+    if (opts?.split) args.push("--split");
+    if (opts?.format) args.push("--format", opts.format);
+    if (opts?.inputDeviceUid) args.push("--input-device", opts.inputDeviceUid);
+    if (opts?.workDir) args.push("--work-dir", opts.workDir);
+    return args;
+}
+
+/**
+ * Runs `system-recorder recover` to rebuild an interrupted take from the raw
+ * stream temps in its durable work dir. Resolves to the helper's terminal
+ * status (`stopped` with the file, or `error` with a message); never rejects.
+ */
+export function runRecover(
+    binaryPath: string,
+    opts: { workDir: string; output: string; format: RecordingFormat; split: boolean },
+    timeoutMs = 30 * 60_000
+): Promise<RecorderStatus> {
+    return new Promise((resolve) => {
+        let settled = false;
+        const done = (s: RecorderStatus): void => {
+            if (settled) return;
+            settled = true;
+            resolve(s);
+        };
+        const args = [
+            "recover",
+            "--work-dir", opts.workDir,
+            "--output", opts.output,
+            "--format", opts.format,
+        ];
+        if (opts.split) args.push("--split");
+        log("spawning recover", { args: args.join(" ") });
+        let proc: ChildProcess;
+        try {
+            proc = spawn(binaryPath, args, { stdio: ["ignore", "pipe", "pipe"] });
+        } catch (e) {
+            done({ status: "error", message: String(e) });
+            return;
+        }
+        const timer = window.setTimeout(() => {
+            proc.kill("SIGKILL");
+            done({ status: "error", message: "Recovering the recording timed out" });
+        }, timeoutMs);
+        let buffer = "";
+        let last: RecorderStatus | null = null;
+        proc.stdout?.on("data", (d: string | Uint8Array) => {
+            const parsed = parseStatusLines(d.toString(), buffer);
+            buffer = parsed.buffer;
+            for (const st of parsed.statuses) last = st;
+        });
+        proc.on("error", (err: Error) => {
+            window.clearTimeout(timer);
+            done({ status: "error", message: err.message });
+        });
+        proc.on("close", (code: number | null) => {
+            window.clearTimeout(timer);
+            const tail = parseStatusLines("\n", buffer).statuses.pop();
+            const status = tail ?? last;
+            log("recover exited", { code, status: status?.status });
+            done(
+                status ?? {
+                    status: "error",
+                    message: `Recover exited with code ${code ?? "null"}`,
+                }
+            );
+        });
+    });
 }

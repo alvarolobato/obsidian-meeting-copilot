@@ -339,6 +339,18 @@ current (e.g. `actions/checkout@v5`, `actions/setup-node@v5`).
   `main.ts`. Nothing ships to end users while the flag is off; changing it needs
   a plugin reload. User-facing steps live under *Debugging notifications* in
   [`docs/development.md`](./docs/development.md).
+- **Durable recording sessions (`src/recordings/inProgress*.ts`):** every
+  recording gets a session folder under
+  `~/Library/Application Support/Meeting Copilot/in-progress/` (passed to the
+  helper as `--work-dir`; holds `session.json`, the raw `system.wav`/`mic.wav`
+  streams and, once finished, `result.json`). Never the OS temp folder (macOS
+  wipes it at boot) and never the vault (sync/indexing of growing raw PCM).
+  The folder is removed once the take is linked and its fresh transcription
+  settled; one that outlives its plugin instance (quit, crash, reload, reboot)
+  is adopted by the load-time recovery scan, rebuilding raw streams with
+  `system-recorder recover` when the helper died before finalizing. The helper
+  also finalizes on its own on stop-file, SIGTERM/SIGHUP/SIGINT, or when its
+  parent process (Obsidian) goes away, and ignores SIGPIPE.
 - **Retention safety:** audio is pruned only when the owning note has the
   managed `transcript_saved` frontmatter flag (set by `insertTranscript`), never
   by sniffing the note body — a template placeholder must not cause data loss.

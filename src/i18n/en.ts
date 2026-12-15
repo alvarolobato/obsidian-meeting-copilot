@@ -71,6 +71,12 @@ export const en = {
 		calendarReconnect: "Google Calendar disconnected — reconnect",
 		calendarReconnectAction: "Reconnect",
 		recordingSaved: "Recording saved",
+		recoveredRecording: (note: string) =>
+			`Recovered an interrupted recording for ${note}`,
+		recoveredNoNote: (path: string) =>
+			`Recovered an interrupted recording: saved to ${path} (its meeting note was not found, so it wasn't linked or transcribed)`,
+		recoveryFailed: (dir: string) =>
+			`Could not recover an interrupted recording. The raw audio is kept in ${dir}`,
 		silentDiscarded: "No speech detected — recording discarded",
 		autoTranscribeNotIndexed:
 			"Recording saved, but auto-transcription could not start (the file never appeared in the vault index). Transcribe it from the agenda.",

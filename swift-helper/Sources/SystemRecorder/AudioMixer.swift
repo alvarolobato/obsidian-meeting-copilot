@@ -197,19 +197,33 @@ final class AudioMixer: @unchecked Sendable {
         )
     }
 
-    init(outputURL: URL, format: RecordingFormat, split: Bool = false) throws {
+    /// File names of the raw per-stream PCM temps inside a durable `--work-dir`
+    /// session folder. `recover` reopens exactly these, so start and recover
+    /// share one definition. (Without a work dir the legacy pid-suffixed names
+    /// in the OS temp folder are used — that folder is wiped at boot.)
+    static let workDirSystemStreamName = "system.wav"
+    static let workDirMicStreamName = "mic.wav"
+
+    /// - Parameter workDir: durable session folder for the raw stream temps
+    ///   (see `--work-dir` in main.swift). Nil keeps the legacy OS-temp layout.
+    init(outputURL: URL, format: RecordingFormat, split: Bool = false, workDir: URL? = nil) throws {
         self.outputURL = outputURL
         self.format = format
         self.split = split
 
-        let tempDir = NSTemporaryDirectory()
-        let pid = ProcessInfo.processInfo.processIdentifier
-        systemStream = Stream(
-            tempURL: URL(fileURLWithPath: tempDir).appendingPathComponent("sysrec-system-\(pid).wav")
-        )
-        micStream = Stream(
-            tempURL: URL(fileURLWithPath: tempDir).appendingPathComponent("sysrec-mic-\(pid).wav")
-        )
+        if let workDir {
+            systemStream = Stream(tempURL: workDir.appendingPathComponent(AudioMixer.workDirSystemStreamName))
+            micStream = Stream(tempURL: workDir.appendingPathComponent(AudioMixer.workDirMicStreamName))
+        } else {
+            let tempDir = NSTemporaryDirectory()
+            let pid = ProcessInfo.processInfo.processIdentifier
+            systemStream = Stream(
+                tempURL: URL(fileURLWithPath: tempDir).appendingPathComponent("sysrec-system-\(pid).wav")
+            )
+            micStream = Stream(
+                tempURL: URL(fileURLWithPath: tempDir).appendingPathComponent("sysrec-mic-\(pid).wav")
+            )
+        }
 
         let sidecars = AudioMixer.sidecarURLs(forBase: outputURL)
         meSidecarURL = sidecars.me
@@ -217,6 +231,37 @@ final class AudioMixer: @unchecked Sendable {
         speechSidecarURL = sidecars.speech
 
         for url in [outputURL, systemStream.tempURL, micStream.tempURL, meSidecarURL, themSidecarURL, speechSidecarURL] {
+            if FileManager.default.fileExists(atPath: url.path) {
+                try FileManager.default.removeItem(at: url)
+            }
+        }
+    }
+
+    /// Recovery mode (`system-recorder recover`): adopt raw stream temps left
+    /// behind by a helper that died before finalize (Obsidian force-quit, crash,
+    /// power loss). The streams are treated as already closed, so `finalize()`
+    /// goes straight to mixing + sidecars exactly as a normal stop would. The
+    /// caller (the plugin) repairs WAV headers a killed writer never finalized
+    /// before invoking this, so the frame counts read here are real. A missing
+    /// or unreadable stream contributes nothing (one-sided recovery beats none).
+    init(recoveringSystem systemURL: URL, mic micURL: URL, outputURL: URL, format: RecordingFormat, split: Bool) throws {
+        self.outputURL = outputURL
+        self.format = format
+        self.split = split
+        systemStream = Stream(tempURL: systemURL)
+        micStream = Stream(tempURL: micURL)
+        let sidecars = AudioMixer.sidecarURLs(forBase: outputURL)
+        meSidecarURL = sidecars.me
+        themSidecarURL = sidecars.them
+        speechSidecarURL = sidecars.speech
+        for stream in [systemStream, micStream] {
+            stream.closed = true
+            if FileManager.default.fileExists(atPath: stream.tempURL.path),
+               let reader = try? AVAudioFile(forReading: stream.tempURL, commonFormat: .pcmFormatFloat32, interleaved: false) {
+                stream.framesWritten = reader.length
+            }
+        }
+        for url in [outputURL, meSidecarURL, themSidecarURL, speechSidecarURL] {
             if FileManager.default.fileExists(atPath: url.path) {
                 try FileManager.default.removeItem(at: url)
             }
