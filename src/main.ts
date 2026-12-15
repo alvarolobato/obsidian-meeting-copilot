@@ -1473,17 +1473,30 @@ export default class SystemRecordingPlugin extends Plugin {
                           helperPid: null,
                       })
                     : null;
-                this.currentSessionDir = sessionDir;
                 if (sessionDir) this.ownedSessions.add(sessionDir);
+                const pidBefore = this.recorder.pid;
                 this.recorder.start(binaryPath, absolutePath, {
                     split,
                     format,
                     inputDeviceUid,
                     workDir: sessionDir ?? undefined,
                 });
+                // Whether start() actually spawned a helper: a new pid. (Works
+                // whether start() returns void or a boolean — an early
+                // "already recording" return leaves the previous pid, or none.)
                 const helperPid = this.recorder.pid;
-                if (sessionDir && helperPid) {
-                    this.sessions.setHelperPid(sessionDir, helperPid);
+                const spawned = helperPid !== null && helperPid !== pidBefore;
+                if (sessionDir) {
+                    if (spawned) {
+                        this.currentSessionDir = sessionDir;
+                        this.sessions.setHelperPid(sessionDir, helperPid);
+                    } else {
+                        // Nothing will ever write to it: drop it rather than
+                        // leave a pid-less folder for recovery to puzzle over,
+                        // and keep the running take's session current.
+                        this.ownedSessions.delete(sessionDir);
+                        this.sessions.remove(sessionDir);
+                    }
                 }
                 this.recordingStartTime = Date.now();
                 this.maxRecordingCancelled = false;
