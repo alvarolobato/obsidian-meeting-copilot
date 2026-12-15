@@ -3,7 +3,7 @@ import AVFoundation
 
 // MARK: - Argument parsing
 
-let usage = "Usage: system-recorder start --output <path> --stop-file <path> [--split] [--format \(RecordingFormat.usageList)] [--input-device <uid>]\n       system-recorder list-devices\n       system-recorder transcribe --manifest <path>"
+let usage = "Usage: system-recorder start --output <path> --stop-file <path> [--split] [--format \(RecordingFormat.usageList)] [--input-device <uid>] [--control-file <path>] [--follow-zoom-mute]\n       system-recorder list-devices\n       system-recorder transcribe --manifest <path>"
 
 // MARK: - JSON output helper
 
@@ -58,6 +58,10 @@ var format = RecordingFormat.wav
 // default. Empty/nil = system default; a UID that no longer resolves falls
 // back to the default with a warning (see AudioCaptureManager).
 var inputDeviceUID: String?
+// Microphone mute control (issue #178): a file the plugin writes "muted" /
+// "live" to, and whether to report Zoom's own mute state. See MicMute.swift.
+var controlFilePath: String?
+var followZoomMute = false
 var argIndex = 6
 while argIndex < args.count {
     switch args[argIndex] {
@@ -71,6 +75,13 @@ while argIndex < args.count {
         }
         format = parsed
         argIndex += 2
+    case "--control-file":
+        guard argIndex + 1 < args.count else { fail(usage) }
+        controlFilePath = args[argIndex + 1]
+        argIndex += 2
+    case "--follow-zoom-mute":
+        followZoomMute = true
+        argIndex += 1
     case "--input-device":
         guard argIndex + 1 < args.count else { fail(usage) }
         let uid = args[argIndex + 1]
@@ -142,6 +153,11 @@ if #available(macOS 13.0, *) {
     captureManager.onSystemAudioPCM = { buffer in
         mixer.appendSystemAudioPCM(buffer)
     }
+
+    let micMute = MicMuteController(
+        mixer: mixer, controlFilePath: controlFilePath, followZoom: followZoomMute
+    )
+    micMute.start()
 
     // Wire microphone audio → mixer
     captureManager.onMicrophoneAudio = { buffer, _ in
@@ -275,6 +291,7 @@ if #available(macOS 13.0, *) {
             watchdog.cancel()
             try? FileManager.default.removeItem(atPath: stopFilePath)
 
+            micMute.stop()
             Task {
                 await captureManager.stopCapture()
 

@@ -10,7 +10,13 @@ export type { RecordingFormat };
 export interface RecorderStatus {
     // "warning" is non-fatal (e.g. a device-change capture restart failed);
     // recording continues.
-    status: "recording" | "stopped" | "error" | "warning";
+    // "zoom-mute" reports Zoom's detected mute state (`state`); "mic" confirms
+    // the helper applied a mute change (`muted`). Both only on change (#178).
+    status: "recording" | "stopped" | "error" | "warning" | "zoom-mute" | "mic";
+    /** `zoom-mute` only: "muted" | "unmuted" | "unknown" | "no-permission". */
+    state?: string;
+    /** `mic` only: whether mic buffers are now replaced by silence. */
+    muted?: boolean;
     duration?: number;
     file?: string;
     message?: string;
@@ -33,6 +39,11 @@ export interface RecorderStartOptions {
      * back to the default (the helper emits a non-fatal "warning" status).
      */
     inputDeviceUid?: string;
+    /**
+     * Ask the helper to report Zoom's mute state (via Accessibility) while
+     * recording (#178). The plugin decides what to do with it.
+     */
+    followZoomMute?: boolean;
 }
 
 /** An input (microphone) device the user can pick, from the helper's `list-devices`. */
@@ -171,6 +182,8 @@ export class Recorder {
     private process: ChildProcess | null = null;
     private _isRecording = false;
     private stopFilePath: string | null = null;
+    /** File the helper polls for "muted"/"live" mic commands (#178). */
+    private controlFilePath: string | null = null;
     /** Basename of the output path — correlates start/stop/exit in console exports (#129). */
     private sessionId: string | null = null;
     /** True after this session's stop-file has been written (#130). */
@@ -179,12 +192,65 @@ export class Recorder {
     private loggedRecording = false;
     /** Injected for unit tests (#130). */
     private readonly writeStopFile: (path: string, data: string) => void;
+    /** Injected for unit tests: atomic control-file write (#178). */
+    private readonly writeControlFile: (path: string, data: string) => void;
 
     onStatus: ((status: RecorderStatus) => void) | null = null;
     onError: ((message: string) => void) | null = null;
 
-    constructor(opts?: { writeStopFile?: (path: string, data: string) => void }) {
+    constructor(opts?: {
+        writeStopFile?: (path: string, data: string) => void;
+        writeControlFile?: (path: string, data: string) => void;
+    }) {
         this.writeStopFile = opts?.writeStopFile ?? ((p, d) => fs.writeFileSync(p, d));
+        this.writeControlFile =
+            opts?.writeControlFile ??
+            ((p, d) => {
+                // tmp + rename so the helper never reads a half-written command.
+                const tmp = `${p}.tmp`;
+                fs.writeFileSync(tmp, d);
+                fs.renameSync(tmp, p);
+            });
+    }
+
+    /**
+     * Mute or unmute the microphone of the running recording: the helper then
+     * writes silence in place of mic audio (keeping the timeline aligned).
+     * Returns false when not recording or the write failed.
+     */
+    setMicMuted(muted: boolean): boolean {
+        if (!this._isRecording || !this.controlFilePath) return false;
+        try {
+            this.writeControlFile(this.controlFilePath, muted ? "muted" : "live");
+            log("mic mute requested", { session: this.sessionId, muted });
+            return true;
+        } catch (e) {
+            log("mic mute write failed", {
+                session: this.sessionId,
+                message: e instanceof Error ? e.message : String(e),
+            });
+            return false;
+        }
+    }
+
+    /** Drop this session's control file (the helper also removes it on stop). */
+    private clearControlFile(): void {
+        const p = this.controlFilePath;
+        this.controlFilePath = null;
+        if (!p) return;
+        for (const f of [p, `${p}.tmp`]) {
+            try {
+                fs.rmSync(f, { force: true });
+            } catch {
+                /* ignore */
+            }
+        }
+    }
+
+    /** Test-only: arm a control-file path without spawning the helper (#178). */
+    armForMuteTest(controlFilePath: string): void {
+        this._isRecording = true;
+        this.controlFilePath = controlFilePath;
     }
 
     get isRecording(): boolean {
@@ -238,6 +304,15 @@ export class Recorder {
         if (opts?.inputDeviceUid) {
             spawnArgs.push("--input-device", opts.inputDeviceUid);
         }
+        // Mic mute control (#178): always armed so the manual toggle works
+        // even with Zoom following off.
+        const controlFile = path.join(
+            os.tmpdir(),
+            `system-recorder-control-${Date.now()}`
+        );
+        this.controlFilePath = controlFile;
+        spawnArgs.push("--control-file", controlFile);
+        if (opts?.followZoomMute) spawnArgs.push("--follow-zoom-mute");
 
         log("spawning helper", {
             session: this.sessionId,
@@ -300,6 +375,7 @@ export class Recorder {
             this._isRecording = false;
             this.process = null;
             this.stopFilePath = null;
+            this.clearControlFile();
             this.stopSignaled = false;
             log("helper exited", {
                 session,
@@ -321,6 +397,7 @@ export class Recorder {
             this._isRecording = false;
             this.process = null;
             this.stopFilePath = null;
+            this.clearControlFile();
             this.stopSignaled = false;
             log("helper spawn error", {
                 session: this.sessionId,

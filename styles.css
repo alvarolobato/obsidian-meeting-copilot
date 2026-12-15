@@ -194,6 +194,27 @@
     animation: recording-pulse 1.5s ease-in-out infinite;
 }
 
+/* Mic-mute indicator (#178): gray while the mic is recorded, red when muted. */
+.side-dock-ribbon-action.mc-mic-mute {
+    color: var(--text-faint);
+}
+
+.side-dock-ribbon-action.mc-mic-mute.is-muted {
+    color: var(--text-error);
+}
+
+.mc-rec-mute:not(:empty) {
+    display: inline-flex;
+    align-items: center;
+    margin-left: 6px;
+    color: var(--text-error);
+}
+
+.mc-rec-mute svg {
+    width: var(--icon-xs);
+    height: var(--icon-xs);
+}
+
 @keyframes recording-pulse {
     0%, 100% { opacity: 1; }
     50% { opacity: 0.4; }

@@ -94,3 +94,47 @@ describe("Recorder.stop idempotency (#130)", () => {
 		expect(recorder.hasStopBeenSignaled).toBe(true);
 	});
 });
+
+describe("Recorder.setMicMuted (#178)", () => {
+	it("is a no-op when not recording", () => {
+		const writeControlFile = vi.fn();
+		const recorder = new Recorder({ writeControlFile });
+		expect(recorder.setMicMuted(true)).toBe(false);
+		expect(writeControlFile).not.toHaveBeenCalled();
+	});
+
+	it("writes muted/live to the control file", () => {
+		const writeControlFile = vi.fn();
+		const recorder = new Recorder({ writeControlFile });
+		recorder.armForMuteTest("/tmp/control-test");
+		expect(recorder.setMicMuted(true)).toBe(true);
+		expect(recorder.setMicMuted(false)).toBe(true);
+		expect(writeControlFile.mock.calls).toEqual([
+			["/tmp/control-test", "muted"],
+			["/tmp/control-test", "live"],
+		]);
+	});
+
+	it("reports a failed write instead of throwing", () => {
+		const recorder = new Recorder({
+			writeControlFile: () => {
+				throw new Error("EACCES");
+			},
+		});
+		recorder.armForMuteTest("/tmp/control-test");
+		expect(recorder.setMicMuted(true)).toBe(false);
+	});
+});
+
+describe("parseStatusLines mute statuses (#178)", () => {
+	it("passes zoom-mute and mic statuses through", () => {
+		const { statuses } = parseStatusLines(
+			'{"status":"zoom-mute","state":"muted"}\n{"status":"mic","muted":true}\n',
+			""
+		);
+		expect(statuses).toEqual([
+			{ status: "zoom-mute", state: "muted" },
+			{ status: "mic", muted: true },
+		]);
+	});
+});

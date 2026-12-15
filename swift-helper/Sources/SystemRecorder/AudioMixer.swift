@@ -438,7 +438,46 @@ final class AudioMixer: @unchecked Sendable {
     // MARK: - Microphone audio (from AVAudioEngine)
 
     func appendMicrophoneAudio(_ buffer: AVAudioPCMBuffer) {
+        if isMicMuted {
+            // Muted (Zoom mute or the user's manual toggle, issue #178): write
+            // silence of the same length rather than dropping the buffer, so
+            // the mic timeline stays frame-aligned with system audio.
+            if let silent = AudioMixer.silentCopy(of: buffer) {
+                append(silent, to: micStream)
+            }
+            return
+        }
         append(buffer, to: micStream)
+    }
+
+    private let micMuteLock = NSLock()
+    private var micMuted = false
+
+    /// Whether incoming microphone buffers are currently replaced by silence.
+    var isMicMuted: Bool {
+        micMuteLock.lock()
+        defer { micMuteLock.unlock() }
+        return micMuted
+    }
+
+    func setMicMuted(_ muted: Bool) {
+        micMuteLock.lock()
+        micMuted = muted
+        micMuteLock.unlock()
+    }
+
+    /// A zero-filled buffer with the same format and length as `buffer`.
+    /// Format-agnostic: zeroes every backing AudioBuffer's bytes, which is
+    /// silence for both float and signed-integer PCM.
+    static func silentCopy(of buffer: AVAudioPCMBuffer) -> AVAudioPCMBuffer? {
+        guard let copy = AVAudioPCMBuffer(
+            pcmFormat: buffer.format, frameCapacity: buffer.frameLength
+        ) else { return nil }
+        copy.frameLength = buffer.frameLength
+        for ab in UnsafeMutableAudioBufferListPointer(copy.mutableAudioBufferList) {
+            if let data = ab.mData { memset(data, 0, Int(ab.mDataByteSize)) }
+        }
+        return copy
     }
 
     /// Pads the microphone stream with silence up to `elapsedSeconds` of its
