@@ -1,4 +1,4 @@
-import { Component, FileSystemAdapter, MarkdownRenderer, MarkdownView, Menu, normalizePath, Notice, Platform, Plugin, setIcon, TFile, TFolder } from "obsidian";
+import { Component, FileSystemAdapter, getFrontMatterInfo, MarkdownRenderer, MarkdownView, Menu, normalizePath, Notice, parseYaml, Platform, Plugin, setIcon, TFile, TFolder } from "obsidian";
 import {
     DEFAULT_SETTINGS,
     inferSttApiType,
@@ -204,6 +204,7 @@ import {
     sidecarPathsFor,
 } from "./transcribe/sidecar";
 import {
+    ignoreMicFromNoteText,
     isIgnoringMic,
     resolveTakeSource,
     toggleIgnoreMicInFrontmatter,
@@ -6032,8 +6033,11 @@ export default class SystemRecordingPlugin extends Plugin {
 
     private async noteHasIgnoreMic(note: TFile): Promise<boolean> {
         try {
-            const fm = parseFrontmatter(await this.app.vault.read(note));
-            if (fm) return isIgnoringMic(fm);
+            const fresh = ignoreMicFromNoteText(await this.app.vault.read(note), {
+                frontmatterOf: getFrontMatterInfo,
+                parse: parseYaml,
+            });
+            if (fresh !== null) return fresh;
         } catch {
             /* fall through to the cache */
         }

@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
 	applyIgnoreMic,
+	ignoreMicFromNoteText,
 	IGNORE_MIC_KEY,
 	isIgnoringMic,
 	planTakeTranscription,
@@ -126,5 +127,52 @@ describe("flag read from note frontmatter (what every re-transcribe reads)", () 
 			});
 			expect(plan.sourcePath).toBe(base.themPath);
 		}
+	});
+});
+
+describe("ignoreMicFromNoteText (fresh read used by every transcription)", () => {
+	// A minimal stand-in for Obsidian's getFrontMatterInfo + parseYaml that
+	// behaves like a raw-scalar reader: the worst case for inline comments.
+	const rawYaml = {
+		frontmatterOf: (content: string) => {
+			const m = content.match(/^---\n([\s\S]*?)\n---/);
+			return { exists: !!m, frontmatter: m?.[1] ?? "" };
+		},
+		parse: (yaml: string): Record<string, string> =>
+			Object.fromEntries<string>(
+				yaml
+					.split("\n")
+					.map((l) => l.match(/^([\w-]+):\s*(.*)$/))
+					.filter((m): m is RegExpMatchArray => !!m)
+					.map((m): [string, string] => [m[1] ?? "", m[2] ?? ""])
+			),
+	};
+
+	it("honors an inline comment after the value (regression)", () => {
+		expect(isIgnoringMic({ [IGNORE_MIC_KEY]: "true # room audio" })).toBe(true);
+		expect(
+			ignoreMicFromNoteText("---\nignore_mic: true # room audio\n---\nbody", rawYaml)
+		).toBe(true);
+		expect(ignoreMicFromNoteText("---\nignore_mic: 'true'\n---\n", rawYaml)).toBe(true);
+	});
+
+	it("a real YAML boolean from the parser counts", () => {
+		const parsed = { frontmatterOf: rawYaml.frontmatterOf, parse: () => ({ ignore_mic: true }) };
+		expect(ignoreMicFromNoteText("---\nignore_mic: true\n---\n", parsed)).toBe(true);
+	});
+
+	it("returns null (use the cache) for no frontmatter or a parse error", () => {
+		expect(ignoreMicFromNoteText("# no frontmatter", rawYaml)).toBeNull();
+		const broken = {
+			frontmatterOf: rawYaml.frontmatterOf,
+			parse: () => {
+				throw new Error("bad yaml");
+			},
+		};
+		expect(ignoreMicFromNoteText("---\n: :\n---\n", broken)).toBeNull();
+	});
+
+	it("off when the key is absent", () => {
+		expect(ignoreMicFromNoteText("---\ntitle: x\n---\n", rawYaml)).toBe(false);
 	});
 });

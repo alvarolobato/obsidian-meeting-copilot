@@ -25,9 +25,39 @@ export function isIgnoringMic(
 	// Tolerant so the menu (Obsidian's YAML parse, where `True` is a boolean)
 	// and transcription (our raw-text parse, where it stays a string) agree on
 	// a hand-edited value: true / True / TRUE / "true" all count.
+	// A trailing YAML comment (`true # room audio`) is stripped too, for a
+	// reader that kept the raw scalar.
 	const v = fm?.[IGNORE_MIC_KEY];
 	if (v === true) return true;
-	return typeof v === "string" && v.trim().toLowerCase() === "true";
+	if (typeof v !== "string") return false;
+	const scalar = v.replace(/\s+#.*$/, "").trim().replace(/^(["'])(.*)\1$/, "$2");
+	return scalar.toLowerCase() === "true";
+}
+
+/**
+ * Reads the flag from a note's raw text with a real YAML parser (injected:
+ * Obsidian's `getFrontMatterInfo` + `parseYaml` at runtime), so it agrees with
+ * Obsidian's own metadata cache on every YAML form (inline comments, quoting,
+ * `True`). Returns null when the note has no frontmatter or it doesn't parse,
+ * so the caller can fall back to the metadata cache.
+ */
+export function ignoreMicFromNoteText(
+	content: string,
+	yaml: {
+		frontmatterOf: (content: string) => { exists: boolean; frontmatter: string };
+		parse: (yaml: string) => unknown;
+	}
+): boolean | null {
+	const info = yaml.frontmatterOf(content);
+	if (!info.exists) return null;
+	try {
+		const fm = yaml.parse(info.frontmatter);
+		if (fm === null || fm === undefined) return false;
+		if (typeof fm !== "object" || Array.isArray(fm)) return null;
+		return isIgnoringMic(fm as Record<string, unknown>);
+	} catch {
+		return null;
+	}
 }
 
 /**
