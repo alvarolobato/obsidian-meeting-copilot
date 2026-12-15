@@ -204,9 +204,12 @@ import {
     sidecarPathsFor,
 } from "./transcribe/sidecar";
 import {
+    emptyTakeAction,
     ignoreMicFromNoteText,
     isIgnoringMic,
+    rebuildTakeOutcome,
     resolveTakeSource,
+    shouldSplitRecording,
     toggleIgnoreMicInFrontmatter,
 } from "./transcribe/micPolicy";
 import { preferWindows, pregateSources, type SpeechWindows } from "./transcribe/diarize";
@@ -1400,8 +1403,21 @@ export default class SystemRecordingPlugin extends Plugin {
                 // one fresh chance to deep-link to System Settings.
                 this.screenSettingsOpened = false;
                 const inputDeviceUid = await this.resolveInputDeviceUid(binaryPath);
+                // A note with "Ignore my microphone" on needs the `.them` track
+                // even when speaker separation is off (covers a new take into an
+                // existing note too — both come through here).
+                const targetNote =
+                    meeting.note ??
+                    this.app.vault.getAbstractFileByPath(meeting.notePath);
+                const ignoreMic =
+                    targetNote instanceof TFile
+                        ? await this.noteHasIgnoreMic(targetNote)
+                        : false;
                 this.recorder.start(binaryPath, absolutePath, {
-                    split: this.shouldSeparateSpeakers(),
+                    split: shouldSplitRecording(
+                        this.shouldSeparateSpeakers(),
+                        ignoreMic
+                    ),
                     format,
                     inputDeviceUid,
                 });
@@ -6065,9 +6081,19 @@ export default class SystemRecordingPlugin extends Plugin {
      */
     private async toggleIgnoreMic(note: TFile): Promise<void> {
         let next = false;
-        await this.app.fileManager.processFrontMatter(note, (fm) => {
-            next = toggleIgnoreMicInFrontmatter(fm as Record<string, unknown>);
-        });
+        try {
+            await this.app.fileManager.processFrontMatter(note, (fm) => {
+                next = toggleIgnoreMicInFrontmatter(fm as Record<string, unknown>);
+            });
+        } catch (e) {
+            const message = e instanceof Error ? e.message : String(e);
+            mcLog("transcribe", "ignore-mic toggle failed", {
+                note: note.path,
+                error: message,
+            });
+            new Notice(t().notices.ignoreMicToggleFailed(message));
+            return;
+        }
         mcLog("transcribe", "ignore-mic toggled", { note: note.path, on: next });
         const hasTranscript = this.noteHasSavedTranscript(note);
         const n = t().notices;
@@ -6502,19 +6528,6 @@ export default class SystemRecordingPlugin extends Plugin {
         const res = await this.transcribeTakeToText(recording, label, mode, signal, {
             note,
         });
-        if (res.kind === "empty" && res.themOnly) {
-            // Only the meeting-audio track was transcribed and it was silent.
-            // That says nothing about the mic (still on disk in `.me`), so
-            // never auto-discard here — tell the user why it came back empty.
-            mcLog("recorder", "keep empty transcript", {
-                recording: recording.path,
-                fresh,
-                reason: "ignore-mic them-only",
-            });
-            new Notice(t().notices.ignoreMicEmpty);
-            if (!this.recorder.isRecording) this.clearActionStatus();
-            return null;
-        }
         if (res.kind === "empty") {
             // A fresh recording with no speech is the "started before anyone
             // joined" throwaway — discard it (audio + link) so the meeting
@@ -6523,11 +6536,16 @@ export default class SystemRecordingPlugin extends Plugin {
             // Safety net: if the recorder's own speech detection (split-mode
             // speech.json) found speech, an empty transcript is a transcription
             // miss, not silence — keep the audio rather than discard it.
-            if (
-                fresh &&
-                this.settings.discardSilentRecordings &&
-                !(await this.recordingHasSpeech(recording))
-            ) {
+            const action = emptyTakeAction({
+                fresh,
+                discardEnabled: this.settings.discardSilentRecordings,
+                themOnly: res.themOnly ?? false,
+                hasSpeech:
+                    fresh && this.settings.discardSilentRecordings
+                        ? await this.recordingHasSpeech(recording)
+                        : true,
+            });
+            if (action === "discard") {
                 mcLog("recorder", "discard silent", {
                     recording: recording.path,
                     hasSpeech: false,
@@ -6540,9 +6558,14 @@ export default class SystemRecordingPlugin extends Plugin {
                         recording: recording.path,
                         fresh,
                         discardEnabled: this.settings.discardSilentRecordings,
+                        themOnly: action === "keep-ignore-mic",
                     });
                 }
-                new Notice(t().notices.transcribeEmpty);
+                new Notice(
+                    action === "keep-ignore-mic"
+                        ? t().notices.ignoreMicEmpty
+                        : t().notices.transcribeEmpty
+                );
             }
             if (!this.recorder.isRecording) this.clearActionStatus();
             return null;
@@ -6624,6 +6647,7 @@ export default class SystemRecordingPlugin extends Plugin {
         const segments: string[] = [];
         let allText = true;
         const takeNotices = { ignoreMicFallbackShown: false };
+        let skippedThemOnly = 0;
         try {
             for (const take of takes) {
                 if (this.taskQueue.snapshot().running) {
@@ -6647,8 +6671,19 @@ export default class SystemRecordingPlugin extends Plugin {
                     },
                 });
                 const res = outcome.value;
+                const takeOutcome = rebuildTakeOutcome(res);
                 if (res?.kind === "text") {
                     segments.push(res.text);
+                    continue;
+                }
+                if (takeOutcome === "skip") {
+                    // Empty `.them`-only take under "Ignore my microphone": the
+                    // room said nothing through the meeting app during it. Skip
+                    // it rather than failing the whole rebuild.
+                    skippedThemOnly++;
+                    mcLog("transcribe", "rebuild skip empty them-only take", {
+                        take: take.path,
+                    });
                     continue;
                 }
                 // Any non-text outcome (empty/partial/error) means we can't
@@ -6660,8 +6695,6 @@ export default class SystemRecordingPlugin extends Plugin {
                     new Notice(t().notices.transcribePartial);
                 else if (res?.kind === "error")
                     new Notice(t().notices.transcribeError(res.message));
-                else if (res?.kind === "empty" && res.themOnly)
-                    new Notice(t().notices.ignoreMicEmpty);
                 else new Notice(t().notices.transcribeEmpty);
             }
         } catch (e) {
@@ -6672,6 +6705,13 @@ export default class SystemRecordingPlugin extends Plugin {
                     error: e instanceof Error ? e.message : String(e),
                 });
             }
+            return;
+        }
+        if (allText && segments.length === 0 && skippedThemOnly > 0) {
+            // Every take was an empty `.them`-only pass: nothing to write, and
+            // the reason is the flag — say so instead of "incomplete".
+            new Notice(t().notices.ignoreMicEmpty);
+            if (!this.recorder.isRecording) this.clearActionStatus();
             return;
         }
         if (!allText || segments.length === 0) {

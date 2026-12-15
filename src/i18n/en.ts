@@ -120,9 +120,11 @@ export const en = {
 		diarizationNoTimestamps:
 			"Speaker separation was skipped: the endpoint returned no timestamps this time. Run 'Load models' to re-check.",
 		ignoreMicOn:
-			"Ignoring your microphone for this meeting: transcripts will use only the meeting audio (handy when you joined from a room). Your mic is still recorded, so you can turn this off any time.",
+			"Ignoring your microphone for this meeting: transcripts will use only the meeting audio (handy when you joined from a room). Your mic is still recorded, so you can turn this off any time. It applies to any transcription that starts from now on, including ones already queued; takes recorded without a separate meeting-audio track still include the mic.",
 		ignoreMicOff:
-			"Your microphone is included again in this meeting's transcripts.",
+			"Your microphone is included again in this meeting's transcripts, from the next transcription that starts (including ones already queued).",
+		ignoreMicToggleFailed: (error: string) =>
+			`Couldn't change "Ignore my microphone" for this meeting: ${error}`,
 		ignoreMicRetranscribeHint:
 			"Re-transcribe the recording to update the existing transcript.",
 		ignoreMicNoTracks:

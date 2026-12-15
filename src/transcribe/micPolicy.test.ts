@@ -1,6 +1,9 @@
 import { describe, expect, it } from "vitest";
 import {
 	applyIgnoreMic,
+	emptyTakeAction,
+	rebuildTakeOutcome,
+	shouldSplitRecording,
 	ignoreMicFromNoteText,
 	IGNORE_MIC_KEY,
 	isIgnoringMic,
@@ -174,5 +177,45 @@ describe("ignoreMicFromNoteText (fresh read used by every transcription)", () =>
 
 	it("off when the key is absent", () => {
 		expect(ignoreMicFromNoteText("---\ntitle: x\n---\n", rawYaml)).toBe(false);
+	});
+});
+
+describe("shouldSplitRecording", () => {
+	it("splits when separation is on, or when the note ignores the mic", () => {
+		expect(shouldSplitRecording(true, false)).toBe(true);
+		expect(shouldSplitRecording(false, true)).toBe(true);
+		expect(shouldSplitRecording(true, true)).toBe(true);
+		expect(shouldSplitRecording(false, false)).toBe(false);
+	});
+});
+
+describe("emptyTakeAction", () => {
+	const base = { fresh: true, discardEnabled: true, themOnly: true, hasSpeech: false };
+	it("discards a fresh them-only take when neither stream had speech", () => {
+		expect(emptyTakeAction(base)).toBe("discard");
+	});
+	it("keeps it (with the ignore-mic notice) when .me had speech", () => {
+		expect(emptyTakeAction({ ...base, hasSpeech: true })).toBe("keep-ignore-mic");
+	});
+	it("never discards a manual re-transcribe or with discard off", () => {
+		expect(emptyTakeAction({ ...base, fresh: false })).toBe("keep-ignore-mic");
+		expect(emptyTakeAction({ ...base, discardEnabled: false })).toBe("keep-ignore-mic");
+	});
+	it("flag off keeps the old behavior", () => {
+		expect(emptyTakeAction({ ...base, themOnly: false })).toBe("discard");
+		expect(emptyTakeAction({ ...base, themOnly: false, hasSpeech: true })).toBe("keep");
+	});
+});
+
+describe("rebuildTakeOutcome", () => {
+	it("skips an empty them-only take instead of failing the rebuild", () => {
+		expect(rebuildTakeOutcome({ kind: "empty", themOnly: true })).toBe("skip");
+	});
+	it("still fails on other non-text outcomes", () => {
+		expect(rebuildTakeOutcome({ kind: "empty" })).toBe("fail");
+		expect(rebuildTakeOutcome({ kind: "partial" })).toBe("fail");
+		expect(rebuildTakeOutcome({ kind: "error" })).toBe("fail");
+		expect(rebuildTakeOutcome(null)).toBe("fail");
+		expect(rebuildTakeOutcome({ kind: "text" })).toBe("text");
 	});
 });

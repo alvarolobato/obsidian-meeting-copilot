@@ -204,3 +204,51 @@ export async function resolveTakeSource<F extends { path: string }>(
 		fallback: "unreadable",
 	};
 }
+
+/**
+ * Whether to record with `--split` (separate `.me`/`.them` sidecars). Normally
+ * that follows speaker separation, which needs a timestamp-capable endpoint;
+ * a note with "Ignore my microphone" on needs the `.them` track regardless —
+ * a them-only pass is a plain mono transcription that needs no timestamps.
+ */
+export function shouldSplitRecording(separationEnabled: boolean, ignoreMic: boolean): boolean {
+	return separationEnabled || ignoreMic;
+}
+
+/** What to do with a fresh take whose transcript came back empty. */
+export type EmptyTakeAction = "discard" | "keep" | "keep-ignore-mic";
+
+/**
+ * A fresh, empty take is the "started before anyone joined" throwaway and may
+ * be discarded — but only when the recorder's speech detection found no speech
+ * on EITHER stream. With "Ignore my microphone" on, an empty `.them`-only
+ * transcript says nothing about the mic, so speech on `.me` keeps the audio
+ * (and the notice explains the flag caused the empty transcript).
+ */
+export function emptyTakeAction(input: {
+	fresh: boolean;
+	discardEnabled: boolean;
+	themOnly: boolean;
+	/** speech.json found speech on me or them (unknown/unreadable = true). */
+	hasSpeech: boolean;
+}): EmptyTakeAction {
+	if (input.fresh && input.discardEnabled && !input.hasSpeech) return "discard";
+	return input.themOnly ? "keep-ignore-mic" : "keep";
+}
+
+/** How a multi-take rebuild treats one take's outcome. */
+export type RebuildTakeOutcome = "text" | "skip" | "fail";
+
+/**
+ * An empty `.them`-only take (the room said nothing through the meeting app
+ * during it) is skipped, not a failure — otherwise a rebuild with the flag on
+ * could never complete. Every other non-text outcome still blocks the rebuild
+ * so a complete transcript is never replaced by a shorter one.
+ */
+export function rebuildTakeOutcome(
+	res: { kind: "text" | "empty" | "partial" | "error"; themOnly?: boolean } | null
+): RebuildTakeOutcome {
+	if (res?.kind === "text") return "text";
+	if (res?.kind === "empty" && res.themOnly) return "skip";
+	return "fail";
+}
