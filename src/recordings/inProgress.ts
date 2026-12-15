@@ -23,6 +23,9 @@ import type { RecordingFormat } from "../transcribe/sidecar";
 
 export const SESSION_MANIFEST = "session.json";
 export const SESSION_RESULT = "result.json";
+export const SESSION_CLAIM = "claim.json";
+export const SESSION_TRANSCRIBED = "transcribed.json";
+export const SESSION_FAILED = "failed.json";
 /** Raw per-stream PCM temps; must match AudioMixer.workDir*StreamName. */
 export const SESSION_STREAMS = ["system.wav", "mic.wav"] as const;
 
@@ -105,7 +108,9 @@ export function parseSessionManifest(raw: string): SessionManifest | null {
 	};
 }
 
-export function parseSessionResult(raw: string): SessionResult | null {
+export function parseSessionResult(
+	raw: string
+): (SessionResult & { unreadable?: string[] }) | null {
 	let v: unknown;
 	try {
 		v = JSON.parse(raw);
@@ -119,91 +124,259 @@ export function parseSessionResult(raw: string): SessionResult | null {
 		file: v.file,
 		duration: typeof v.duration === "number" ? v.duration : undefined,
 		reason: typeof v.reason === "string" ? v.reason : undefined,
+		...(Array.isArray(v.unreadable)
+			? { unreadable: v.unreadable.filter((x): x is string => typeof x === "string") }
+			: {}),
 	};
 }
 
+/** What `ps` reports about a live pid (see {@link parsePsLine}). */
+export interface ProcessInfo {
+	/** Process start, epoch ms (1 s resolution). */
+	startedAtMs: number;
+	/** Full command line (executable + args). */
+	command: string;
+}
+
+const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+
 /**
- * Whether the session's helper may still be running. Conservative: an
- * unknown pid on the same boot counts as alive only while it exists. A pid
- * recorded in a previous boot is always dead (pids are reused after reboot).
- * `kill(pid, 0)` throwing EPERM means "exists, not ours" — still alive.
+ * Parses one `LC_ALL=C ps -p <pid> -o lstart= -o command=` line: a fixed
+ * `Tue Dec 15 08:35:50 2026` local start time, then the command line.
  */
-export function isHelperAlive(
-	manifest: Pick<SessionManifest, "helperPid" | "bootEpochMs">,
-	deps: { kill: (pid: number, sig: 0) => void; currentBootEpochMs: number },
-	bootToleranceMs = 120_000
-): boolean {
-	const pid = manifest.helperPid;
-	if (!pid || pid <= 1) return false;
-	if (
-		manifest.bootEpochMs > 0 &&
-		Math.abs(deps.currentBootEpochMs - manifest.bootEpochMs) > bootToleranceMs
-	) {
-		return false;
-	}
-	try {
-		deps.kill(pid, 0);
-		return true;
-	} catch (e) {
-		return (e as NodeJS.ErrnoException)?.code === "EPERM";
-	}
+export function parsePsLine(line: string): ProcessInfo | null {
+	const m = /^\s*\w{3}\s+(\w{3})\s+(\d{1,2})\s+(\d{1,2}):(\d{2}):(\d{2})\s+(\d{4})\s+(.+?)\s*$/.exec(line);
+	if (!m) return null;
+	const month = MONTHS.indexOf(m[1] ?? "");
+	if (month < 0) return null;
+	const startedAtMs = new Date(
+		Number(m[6]),
+		month,
+		Number(m[2]),
+		Number(m[3]),
+		Number(m[4]),
+		Number(m[5])
+	).getTime();
+	return Number.isFinite(startedAtMs) ? { startedAtMs, command: m[7] ?? "" } : null;
 }
 
 /**
- * Whether a `ps -o comm=` value is our recorder helper (the shipped
- * `system-recorder`, or a dev build's `SystemRecorder`). Guards the orphan
- * nudge so a pid reused by an unrelated process is never signalled.
+ * Whether an executable path (or `ps -o comm=` value) is our recorder helper
+ * (the shipped `system-recorder`, or a dev build's `SystemRecorder`).
  */
 export function isRecorderHelperCommand(comm: string): boolean {
 	const base = comm.trim().split("/").pop() ?? "";
 	return base === "system-recorder" || base === "SystemRecorder";
 }
 
+/**
+ * Whether a live process is *this session's* helper run — not just any
+ * process that happens to hold the pid. A pid can be reused within one boot
+ * (by an unrelated process, this instance's own live helper, or a
+ * `transcribe` run), so all of these must hold: the executable is our helper,
+ * the command line runs `subcommand` against this session's folder, and (when
+ * `expectedStartMs` is given) the process started around then.
+ */
+export function isSessionHelperProcess(
+	info: ProcessInfo,
+	expect: { dir: string; subcommand: "start" | "recover"; expectedStartMs?: number },
+	startToleranceMs = 120_000
+): boolean {
+	// The executable path may contain spaces, so locate the subcommand and
+	// treat everything before it as the executable.
+	const at = info.command.indexOf(` ${expect.subcommand} `);
+	if (at < 0 || !isRecorderHelperCommand(info.command.slice(0, at))) return false;
+	// `--work-dir <dir>` as a whole argument (not a prefix of a longer path).
+	const flag = `--work-dir ${expect.dir}`;
+	const fi = info.command.indexOf(flag);
+	if (fi < 0) return false;
+	const after = info.command.charAt(fi + flag.length);
+	if (after !== "" && after !== " ") return false;
+	if (
+		expect.expectedStartMs !== undefined &&
+		Math.abs(info.startedAtMs - expect.expectedStartMs) > startToleranceMs
+	) {
+		return false;
+	}
+	return true;
+}
+
+/** Injected process inspection (`ps`), plus the current boot epoch. */
+export interface ProcessDeps {
+	inspect: (pid: number) => ProcessInfo | null;
+	currentBootEpochMs: number;
+}
+
+/** A pid recorded in another boot is never alive (pids are reused). */
+function sameBoot(bootEpochMs: number, current: number, toleranceMs = 120_000): boolean {
+	return !(bootEpochMs > 0 && Math.abs(current - bootEpochMs) > toleranceMs);
+}
+
+/**
+ * Whether the session's own `start` helper is still running. "Alive but not
+ * our helper" is dead: see {@link isSessionHelperProcess}.
+ */
+export function isHelperAlive(
+	manifest: Pick<SessionManifest, "helperPid" | "bootEpochMs" | "startedAt">,
+	dir: string,
+	deps: ProcessDeps
+): boolean {
+	const pid = manifest.helperPid;
+	if (!pid || pid <= 1) return false;
+	if (!sameBoot(manifest.bootEpochMs, deps.currentBootEpochMs)) return false;
+	const info = deps.inspect(pid);
+	if (!info) return false;
+	return isSessionHelperProcess(info, {
+		dir,
+		subcommand: "start",
+		expectedStartMs: manifest.startedAt || undefined,
+	});
+}
+
+// MARK: - Claims (one handler per session folder)
+
+/**
+ * `claim.json`: which plugin instance is handling (adopting/recovering) a
+ * session folder. Prevents a reloaded plugin from running a second `recover`
+ * (or a second adoption) on a folder an earlier instance is still on.
+ */
+export interface SessionClaim {
+	ownerPid: number;
+	instanceId: string;
+	bootEpochMs: number;
+	claimedAt: number;
+	/** The `recover` child this claim is running, if any. */
+	recoverPid: number | null;
+}
+
+export function parseSessionClaim(raw: string): SessionClaim | null {
+	let v: unknown;
+	try {
+		v = JSON.parse(raw);
+	} catch {
+		return null;
+	}
+	if (!isRecord(v)) return null;
+	if (typeof v.ownerPid !== "number" || typeof v.instanceId !== "string") return null;
+	return {
+		ownerPid: v.ownerPid,
+		instanceId: v.instanceId,
+		bootEpochMs: typeof v.bootEpochMs === "number" ? v.bootEpochMs : 0,
+		claimedAt: typeof v.claimedAt === "number" ? v.claimedAt : 0,
+		recoverPid: typeof v.recoverPid === "number" ? v.recoverPid : null,
+	};
+}
+
+/**
+ * Whether a claim still binds. Ours (same process + instance) always does.
+ * Another instance in *this* process is an unloaded predecessor — stale,
+ * except while the `recover` child it started is verifiably still running
+ * (unload kills it; this covers a kill that didn't take). A claim from
+ * another live process binds; one from a dead process or earlier boot
+ * doesn't.
+ */
+export function isClaimLive(
+	claim: SessionClaim,
+	self: { pid: number; instanceId: string },
+	dir: string,
+	deps: ProcessDeps & { pidExists: (pid: number) => boolean }
+): boolean {
+	if (claim.ownerPid === self.pid && claim.instanceId === self.instanceId) return true;
+	if (!sameBoot(claim.bootEpochMs, deps.currentBootEpochMs)) return false;
+	if (claim.recoverPid) {
+		const info = deps.inspect(claim.recoverPid);
+		if (info && isSessionHelperProcess(info, { dir, subcommand: "recover" })) return true;
+	}
+	if (claim.ownerPid === self.pid) return false;
+	return deps.pidExists(claim.ownerPid);
+}
+
+// MARK: - Session planning
+
+/** `failed.json`: recovery failed or was partial; kept for the user. */
+export interface SessionFailure {
+	at: number;
+	message: string;
+}
+
 export type SessionAction =
-	/** Not ours to touch (other vault / unreadable manifest). */
-	| { kind: "skip"; reason: "foreign-vault" | "invalid" }
+	/** Not ours to touch, or nothing to do yet. Silent. */
+	| { kind: "skip"; reason: "foreign-vault" | "invalid" | "claimed" | "failed" }
 	/** Helper still running (finalizing after a quit): look again later. */
 	| { kind: "wait" }
-	/** Finished take at `resultFile`: link + transcribe, then remove. */
-	| { kind: "adopt"; resultFile: string }
+	/** Finished take at `resultFile` (absolute): link + transcribe, then remove. */
+	| { kind: "adopt"; resultFile: string; unreadable: string[] }
 	/** Dead helper left raw streams: repair + `recover`, then adopt. */
 	| { kind: "recover" }
 	/** Dead helper left a finished mix it never moved into the vault. */
 	| { kind: "move-mix"; mixFile: string }
-	/** Nothing salvageable (capture never produced audio): remove. */
-	| { kind: "discard" };
+	/** Fully handled already, or nothing salvageable: remove. */
+	| { kind: "discard"; reason: "done" | "empty" | "invalid-stale" };
 
 export interface SessionSnapshot {
 	manifest: SessionManifest | null;
-	result: SessionResult | null;
+	result: (SessionResult & { unreadable?: string[] }) | null;
 	/** Total bytes in the raw stream temps (0 = none or header-only). */
 	rawStreamBytes: number;
-	/** Name of an unmoved mix (`recording.<ext>`) left in the folder, if any. */
+	/** An unmoved mix (`recording.<ext>` / `recovered.<ext>`) left in the folder. */
 	mixFile: string | null;
 	helperAlive: boolean;
 	/** Whether the finished file named by `result` still exists. */
 	resultFileExists: boolean;
+	/** Whether `manifest.recordingPath` exists in the vault. */
+	recordingExists: boolean;
+	/** A binding claim by another plugin instance. */
+	claimedElsewhere: boolean;
+	/** The take was linked and its fresh transcription settled. */
+	transcribed: boolean;
+	failure: SessionFailure | null;
+	/** Age of the session folder (ms). */
+	ageMs: number;
 }
 
 /** A WAV header alone is well under this; anything more holds audio. */
 const MIN_AUDIO_BYTES = 4096 + 1024;
+/** An unreadable session folder is only removed once this old. */
+export const INVALID_SESSION_MAX_AGE_MS = 7 * 24 * 3600_000;
 
 export function planSessionAction(
 	snap: SessionSnapshot,
 	vaultBasePath: string
 ): SessionAction {
 	const m = snap.manifest;
-	if (!m) return { kind: "skip", reason: "invalid" };
+	if (!m) {
+		return snap.ageMs > INVALID_SESSION_MAX_AGE_MS
+			? { kind: "discard", reason: "invalid-stale" }
+			: { kind: "skip", reason: "invalid" };
+	}
 	if (nodePath.resolve(m.vaultBasePath) !== nodePath.resolve(vaultBasePath)) {
+		// Another vault's plugin owns it; leave it alone silently.
 		return { kind: "skip", reason: "foreign-vault" };
 	}
+	if (snap.claimedElsewhere) return { kind: "skip", reason: "claimed" };
+	// Failed/partial recoveries are kept for the user (notified once).
+	if (snap.failure) return { kind: "skip", reason: "failed" };
+	if (snap.transcribed) return { kind: "discard", reason: "done" };
 	if (snap.result && snap.resultFileExists) {
-		return { kind: "adopt", resultFile: snap.result.file };
+		return {
+			kind: "adopt",
+			resultFile: snap.result.file,
+			unreadable: snap.result.unreadable ?? [],
+		};
 	}
 	if (snap.helperAlive) return { kind: "wait" };
 	if (snap.rawStreamBytes > MIN_AUDIO_BYTES) return { kind: "recover" };
 	if (snap.mixFile) return { kind: "move-mix", mixFile: snap.mixFile };
-	return { kind: "discard" };
+	// The helper finished but the result marker was lost (or never written by
+	// an older helper): the take is already at its vault path.
+	if (snap.recordingExists) {
+		return {
+			kind: "adopt",
+			resultFile: nodePath.join(m.vaultBasePath, m.recordingPath),
+			unreadable: [],
+		};
+	}
+	return { kind: "discard", reason: "empty" };
 }
 
 /**
@@ -258,6 +431,8 @@ export function computeWavPatch(header: Uint8Array, fileSize: number): WavPatch 
 			let dataSize = fileSize - dataStart;
 			dataSize -= dataSize % blockAlign;
 			dataSize = Math.min(dataSize, 0xffffffff - dataStart);
+			// Re-round after the clamp so the size stays whole frames.
+			dataSize -= dataSize % blockAlign;
 			return {
 				riffSize: Math.min(dataStart - 8 + dataSize, 0xffffffff),
 				dataSizeOffset: off + 4,

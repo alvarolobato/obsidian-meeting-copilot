@@ -1,5 +1,6 @@
 import Foundation
 import AVFoundation
+import Darwin
 
 /// `system-recorder recover --work-dir <dir> --output <path> [--format wav|m4a] [--split]`
 ///
@@ -11,6 +12,15 @@ import AVFoundation
 /// this. Produces the same artifacts as a normal stop (mix + `.me`/`.them` +
 /// `.speech.json` when split), writes `result.json` into the work dir, and
 /// emits one `stopped` (or `error`) status line. Never returns.
+///
+/// Safety properties:
+/// - One `recover` per work dir at a time (`recover.lock`, O_EXCL with the
+///   holder's pid; a stale lock from a dead/foreign pid is taken over). A
+///   second run reports `{"status":"error","code":"busy"}`.
+/// - Raw streams are only deleted after a successful mix (by finalize), and
+///   only the ones actually consumed. If the move into the vault then fails,
+///   the finished mix (+ sidecars) stays in the work dir and its path is
+///   reported, so nothing is ever lost.
 @available(macOS 13.0, *)
 func runRecover(_ args: [String]) -> Never {
     var workDir: URL?
@@ -41,42 +51,101 @@ func runRecover(_ args: [String]) -> Never {
     }
     guard let workDir, let output, !output.isEmpty else { fail(usage) }
 
+    let lockURL = workDir.appendingPathComponent("recover.lock")
+    guard acquireRecoverLock(lockURL) else {
+        emitJSON(["status": "error", "code": "busy", "message": "Another recovery is already running for this recording"])
+        exit(3)
+    }
+    func finish(_ dict: [String: Any], code: Int32) -> Never {
+        try? FileManager.default.removeItem(at: lockURL)
+        emitJSON(dict)
+        exit(code)
+    }
+
     let systemURL = workDir.appendingPathComponent(AudioMixer.workDirSystemStreamName)
     let micURL = workDir.appendingPathComponent(AudioMixer.workDirMicStreamName)
     let mixURL = workDir.appendingPathComponent("recovered.\(format.fileExtension)")
 
+    let mixer: AudioMixer
+    let duration: Double
     do {
-        let mixer = try AudioMixer(
+        mixer = try AudioMixer(
             recoveringSystem: systemURL, mic: micURL,
             outputURL: mixURL, format: format, split: split
         )
-        let duration = try mixer.finalize()
-        let finalURL = URL(fileURLWithPath: output)
+        duration = try mixer.finalize()
+    } catch {
+        // Mixing failed: finalize only deletes the raw temps on success, so
+        // they are intact. Drop the partial mix.
+        try? FileManager.default.removeItem(at: mixURL)
+        finish(["status": "error", "message": "Failed to recover recording: \(error.localizedDescription)"], code: 1)
+    }
+
+    // From here on the mix in the work dir may be the only copy (the consumed
+    // raw temps are gone): never delete it unless it reached the vault.
+    let finalURL = URL(fileURLWithPath: output)
+    do {
         try FileManager.default.createDirectory(
             at: finalURL.deletingLastPathComponent(), withIntermediateDirectories: true
         )
         try moveReplacing(from: mixURL, to: finalURL)
-        if split {
-            let finalSidecars = AudioMixer.sidecarURLs(forBase: finalURL)
-            for move in [
-                (mixer.meSidecarURL, finalSidecars.me),
-                (mixer.themSidecarURL, finalSidecars.them),
-                (mixer.speechSidecarURL, finalSidecars.speech),
-            ] where FileManager.default.fileExists(atPath: move.0.path) {
-                try? moveReplacing(from: move.0, to: move.1)
-            }
-        }
-        let stopped: [String: Any] = [
-            "status": "stopped", "duration": Int(duration), "file": output, "reason": "recovered",
-        ]
-        writeSessionResult(workDir: workDir, stopped)
-        emitJSON(stopped)
-        exit(0)
     } catch {
-        // Leave the raw temps untouched (finalize only deletes them on
-        // success) so a later attempt — or the user — can still get at them.
-        try? FileManager.default.removeItem(at: mixURL)
-        emitJSON(["status": "error", "message": "Failed to recover recording: \(error.localizedDescription)"])
-        exit(1)
+        finish([
+            "status": "error",
+            "message": "Recovered the recording but could not move it into the vault (\(error.localizedDescription)); it is kept at \(mixURL.path)",
+            "kept": mixURL.path,
+        ], code: 1)
     }
+    if split {
+        let finalSidecars = AudioMixer.sidecarURLs(forBase: finalURL)
+        for move in [
+            (mixer.meSidecarURL, finalSidecars.me),
+            (mixer.themSidecarURL, finalSidecars.them),
+            (mixer.speechSidecarURL, finalSidecars.speech),
+        ] where FileManager.default.fileExists(atPath: move.0.path) {
+            try? moveReplacing(from: move.0, to: move.1)
+        }
+    }
+    var stopped: [String: Any] = [
+        "status": "stopped", "duration": Int(duration), "file": output, "reason": "recovered",
+    ]
+    if !mixer.unreadableStreamPaths.isEmpty {
+        // Partial recovery: say so, and name the raw audio left in place.
+        stopped["unreadable"] = mixer.unreadableStreamPaths
+    }
+    writeSessionResult(workDir: workDir, stopped)
+    finish(stopped, code: 0)
+}
+
+/// O_EXCL lock holding our pid. A lock whose pid is dead, or is not a
+/// recorder helper (pid reuse), is stale and taken over.
+private func acquireRecoverLock(_ url: URL) -> Bool {
+    let me = getpid()
+    for _ in 0..<2 {
+        let fd = open(url.path, O_WRONLY | O_CREAT | O_EXCL, 0o644)
+        if fd >= 0 {
+            let text = "\(me)\n"
+            _ = text.withCString { write(fd, $0, strlen($0)) }
+            close(fd)
+            return true
+        }
+        guard errno == EEXIST else { return false }
+        if let raw = try? String(contentsOf: url, encoding: .utf8),
+           let pid = Int32(raw.trimmingCharacters(in: .whitespacesAndNewlines)),
+           pid > 0, pid != me, isLiveRecorderProcess(pid) {
+            return false
+        }
+        try? FileManager.default.removeItem(at: url)
+    }
+    return false
+}
+
+/// Whether `pid` is alive and runs the same executable as this process.
+private func isLiveRecorderProcess(_ pid: Int32) -> Bool {
+    guard kill(pid, 0) == 0 || errno == EPERM else { return false }
+    var buf = [CChar](repeating: 0, count: 4096)
+    guard proc_pidpath(pid, &buf, UInt32(buf.count)) > 0 else { return false }
+    let theirs = URL(fileURLWithPath: String(cString: buf)).lastPathComponent
+    let mine = URL(fileURLWithPath: CommandLine.arguments[0]).lastPathComponent
+    return theirs == mine
 }

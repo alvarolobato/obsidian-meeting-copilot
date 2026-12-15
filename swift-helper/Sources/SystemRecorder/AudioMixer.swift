@@ -244,6 +244,11 @@ final class AudioMixer: @unchecked Sendable {
     /// caller (the plugin) repairs WAV headers a killed writer never finalized
     /// before invoking this, so the frame counts read here are real. A missing
     /// or unreadable stream contributes nothing (one-sided recovery beats none).
+    /// Recovery only: raw streams that exist with content but couldn't be
+    /// read. Never deleted by `finalize()` (only consumed temps are), and
+    /// reported so the plugin can keep them for the user.
+    private(set) var unreadableStreamPaths: [String] = []
+
     init(recoveringSystem systemURL: URL, mic micURL: URL, outputURL: URL, format: RecordingFormat, split: Bool) throws {
         self.outputURL = outputURL
         self.format = format
@@ -256,9 +261,16 @@ final class AudioMixer: @unchecked Sendable {
         speechSidecarURL = sidecars.speech
         for stream in [systemStream, micStream] {
             stream.closed = true
-            if FileManager.default.fileExists(atPath: stream.tempURL.path),
-               let reader = try? AVAudioFile(forReading: stream.tempURL, commonFormat: .pcmFormatFloat32, interleaved: false) {
+            guard FileManager.default.fileExists(atPath: stream.tempURL.path) else { continue }
+            if let reader = try? AVAudioFile(forReading: stream.tempURL, commonFormat: .pcmFormatFloat32, interleaved: false) {
                 stream.framesWritten = reader.length
+            } else {
+                // A header-only file (stream never delivered audio) is fine to
+                // drop; anything bigger is audio we failed to read — keep it.
+                let size = (try? FileManager.default.attributesOfItem(atPath: stream.tempURL.path)[.size] as? NSNumber)?.int64Value ?? 0
+                if size > 8192 {
+                    unreadableStreamPaths.append(stream.tempURL.path)
+                }
             }
         }
         for url in [outputURL, meSidecarURL, themSidecarURL, speechSidecarURL] {
@@ -549,9 +561,12 @@ final class AudioMixer: @unchecked Sendable {
             writeSplitSidecars()
         }
 
-        // Cleanup temp files
-        try? FileManager.default.removeItem(at: systemStream.tempURL)
-        try? FileManager.default.removeItem(at: micStream.tempURL)
+        // Cleanup temp files — only the ones actually consumed: an unreadable
+        // stream in recovery mode is the user's audio, not ours to delete.
+        for stream in [systemStream, micStream]
+        where !unreadableStreamPaths.contains(stream.tempURL.path) {
+            try? FileManager.default.removeItem(at: stream.tempURL)
+        }
 
         return duration
     }

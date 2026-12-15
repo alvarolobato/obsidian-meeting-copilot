@@ -17,19 +17,15 @@ const manifest: SessionManifest = {
 	bootEpochMs: 0,
 	helperPid: null,
 };
-const deadDeps = {
-	kill: () => {
-		throw Object.assign(new Error("ESRCH"), { code: "ESRCH" });
-	},
-	currentBootEpochMs: 0,
-};
+const self = { pid: 100, instanceId: "me", bootEpochMs: 0 };
 
 describe("InProgressSessions", () => {
 	let root: string;
 	let store: InProgressSessions;
 	beforeEach(() => {
 		root = fs.mkdtempSync(path.join(os.tmpdir(), "mc-sessions-"));
-		store = new InProgressSessions(path.join(root, "in-progress"));
+		// No live processes: nothing is "alive" unless a test says so.
+		store = new InProgressSessions(path.join(root, "in-progress"), () => null, () => false);
 	});
 	afterEach(() => fs.rmSync(root, { recursive: true, force: true }));
 
@@ -41,7 +37,7 @@ describe("InProgressSessions", () => {
 		const dir = store.create("100-abc", manifest);
 		store.setHelperPid(dir, 777);
 		expect(store.list()).toEqual([dir]);
-		const snap = store.snapshot(dir, deadDeps);
+		const snap = store.snapshot(dir, self);
 		expect(snap.manifest).toEqual({ ...manifest, helperPid: 777 });
 		expect(snap).toMatchObject({ result: null, rawStreamBytes: 0, mixFile: null, helperAlive: false });
 	});
@@ -57,7 +53,7 @@ describe("InProgressSessions", () => {
 			path.join(dir, "result.json"),
 			JSON.stringify({ status: "stopped", file: done })
 		);
-		const snap = store.snapshot(dir, deadDeps);
+		const snap = store.snapshot(dir, self);
 		expect(snap.rawStreamBytes).toBe(8000);
 		expect(snap.mixFile).toBe(path.join(dir, "recording.m4a"));
 		expect(snap.result?.file).toBe(done);
@@ -73,5 +69,49 @@ describe("InProgressSessions", () => {
 		expect(fs.existsSync(store.root)).toBe(true);
 		store.remove(dir);
 		expect(fs.existsSync(dir)).toBe(false);
+	});
+
+	it("claims, refuses a live foreign claim, takes over a stale one, releases", () => {
+		const dir = store.create("100-abc", manifest);
+		expect(store.claim(dir, self)).toBe(true);
+		expect(store.snapshot(dir, self).claimedElsewhere).toBe(false);
+		// A reloaded instance in the same process: predecessor's claim is stale.
+		const next = { ...self, instanceId: "next" };
+		expect(store.claim(dir, next)).toBe(true);
+		// Another live process holds it.
+		const liveStore = new InProgressSessions(store.root, () => null, () => true);
+		const other = { pid: 200, instanceId: "x", bootEpochMs: 0 };
+		expect(liveStore.claim(dir, other)).toBe(false);
+		expect(liveStore.snapshot(dir, other).claimedElsewhere).toBe(true);
+		store.release(dir, other); // not theirs: no-op
+		expect(store.readClaim(dir)?.instanceId).toBe("next");
+		store.release(dir, next);
+		expect(store.readClaim(dir)).toBeNull();
+	});
+
+	it("tracks transcribed/failed markers and prunes all but kept files", () => {
+		const dir = store.create("100-abc", manifest);
+		fs.writeFileSync(path.join(dir, "mic.wav"), Buffer.alloc(9000));
+		fs.writeFileSync(path.join(dir, "system.wav"), Buffer.alloc(9000));
+		store.markTranscribed(dir);
+		expect(store.snapshot(dir, self).transcribed).toBe(true);
+		store.markFailed(dir, "partial recovery");
+		store.pruneExcept(dir, [path.join(dir, "mic.wav")]);
+		expect(fs.readdirSync(dir).sort()).toEqual(["failed.json", "mic.wav", "session.json"]);
+		expect(store.snapshot(dir, self).failure?.message).toBe("partial recovery");
+	});
+
+	it("updates the manifest (note renamed mid-recording)", () => {
+		const dir = store.create("100-abc", manifest);
+		store.updateManifest(dir, (m) => (m.notePath === "Meetings/a.md" ? { ...m, notePath: "Meetings/b.md" } : m));
+		expect(store.readManifest(dir)?.notePath).toBe("Meetings/b.md");
+	});
+
+	it("sees the recording at its vault path", () => {
+		const vault = path.join(root, "vault");
+		fs.mkdirSync(path.join(vault, "Meetings/Recordings"), { recursive: true });
+		fs.writeFileSync(path.join(vault, "Meetings/Recordings/a.m4a"), "x");
+		const dir = store.create("100-abc", { ...manifest, vaultBasePath: vault });
+		expect(store.snapshot(dir, self).recordingExists).toBe(true);
 	});
 });

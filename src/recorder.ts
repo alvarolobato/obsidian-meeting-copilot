@@ -21,6 +21,10 @@ export interface RecorderStatus {
      * silence-based auto-stop (see `recordings/silenceAutoStop.ts`).
      */
     silentSeconds?: number;
+    /** `recover` only: "busy" when another recovery holds the folder. */
+    code?: string;
+    /** `recover` only: raw streams that couldn't be read (partial recovery). */
+    unreadable?: string[];
 }
 
 export interface RecorderStartOptions {
@@ -390,64 +394,86 @@ export function buildStartArgs(
     return args;
 }
 
+/** A running `recover`: its terminal status, its pid, and a way to stop it. */
+export interface RecoverRun {
+    done: Promise<RecorderStatus>;
+    pid: number | null;
+    kill: () => void;
+}
+
 /**
  * Runs `system-recorder recover` to rebuild an interrupted take from the raw
- * stream temps in its durable work dir. Resolves to the helper's terminal
- * status (`stopped` with the file, or `error` with a message); never rejects.
+ * stream temps in its durable work dir. `done` resolves to the helper's
+ * terminal status (`stopped` with the file, or `error` with a message) and
+ * never rejects. `kill` stops it (plugin unload): the helper only deletes raw
+ * temps after a successful mix, so a killed run leaves them recoverable.
  */
 export function runRecover(
     binaryPath: string,
     opts: { workDir: string; output: string; format: RecordingFormat; split: boolean },
     timeoutMs = 30 * 60_000
-): Promise<RecorderStatus> {
-    return new Promise((resolve) => {
-        let settled = false;
-        const done = (s: RecorderStatus): void => {
-            if (settled) return;
-            settled = true;
-            resolve(s);
-        };
-        const args = [
-            "recover",
-            "--work-dir", opts.workDir,
-            "--output", opts.output,
-            "--format", opts.format,
-        ];
-        if (opts.split) args.push("--split");
-        log("spawning recover", { args: args.join(" ") });
-        let proc: ChildProcess;
-        try {
-            proc = spawn(binaryPath, args, { stdio: ["ignore", "pipe", "pipe"] });
-        } catch (e) {
-            done({ status: "error", message: String(e) });
-            return;
-        }
-        const timer = window.setTimeout(() => {
-            proc.kill("SIGKILL");
-            done({ status: "error", message: "Recovering the recording timed out" });
-        }, timeoutMs);
-        let buffer = "";
-        let last: RecorderStatus | null = null;
-        proc.stdout?.on("data", (d: string | Uint8Array) => {
-            const parsed = parseStatusLines(d.toString(), buffer);
-            buffer = parsed.buffer;
-            for (const st of parsed.statuses) last = st;
-        });
-        proc.on("error", (err: Error) => {
-            window.clearTimeout(timer);
-            done({ status: "error", message: err.message });
-        });
-        proc.on("close", (code: number | null) => {
-            window.clearTimeout(timer);
-            const tail = parseStatusLines("\n", buffer).statuses.pop();
-            const status = tail ?? last;
-            log("recover exited", { code, status: status?.status });
-            done(
-                status ?? {
-                    status: "error",
-                    message: `Recover exited with code ${code ?? "null"}`,
-                }
-            );
-        });
+): RecoverRun {
+    let resolveDone: (s: RecorderStatus) => void = () => {};
+    const done = new Promise<RecorderStatus>((r) => (resolveDone = r));
+    let settled = false;
+    const settle = (s: RecorderStatus): void => {
+        if (settled) return;
+        settled = true;
+        resolveDone(s);
+    };
+    const args = [
+        "recover",
+        "--work-dir", opts.workDir,
+        "--output", opts.output,
+        "--format", opts.format,
+    ];
+    if (opts.split) args.push("--split");
+    log("spawning recover", { args: args.join(" ") });
+    let proc: ChildProcess;
+    try {
+        proc = spawn(binaryPath, args, { stdio: ["ignore", "pipe", "pipe"] });
+    } catch (e) {
+        settle({ status: "error", message: String(e) });
+        return { done, pid: null, kill: () => {} };
+    }
+    const timer = window.setTimeout(() => {
+        proc.kill("SIGKILL");
+        settle({ status: "error", message: "Recovering the recording timed out" });
+    }, timeoutMs);
+    let buffer = "";
+    let last: RecorderStatus | null = null;
+    proc.stdout?.on("data", (d: string | Uint8Array) => {
+        const parsed = parseStatusLines(d.toString(), buffer);
+        buffer = parsed.buffer;
+        for (const st of parsed.statuses) last = st;
     });
+    proc.on("error", (err: Error) => {
+        window.clearTimeout(timer);
+        settle({ status: "error", message: err.message });
+    });
+    proc.on("close", (code: number | null) => {
+        window.clearTimeout(timer);
+        const tail = parseStatusLines("\n", buffer).statuses.pop();
+        const status = tail ?? last;
+        log("recover exited", { code, status: status?.status });
+        settle(
+            status ?? {
+                status: "error",
+                message: `Recover exited with code ${code ?? "null"}`,
+            }
+        );
+    });
+    return {
+        done,
+        pid: proc.pid ?? null,
+        kill: () => {
+            window.clearTimeout(timer);
+            try {
+                proc.kill("SIGTERM");
+            } catch {
+                /* already gone */
+            }
+            settle({ status: "error", message: "Recovery stopped (plugin unloading)" });
+        },
+    };
 }

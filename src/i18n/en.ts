@@ -75,8 +75,10 @@ export const en = {
 			`Recovered an interrupted recording for ${note}`,
 		recoveredNoNote: (path: string) =>
 			`Recovered an interrupted recording: saved to ${path} (its meeting note was not found, so it wasn't linked or transcribed)`,
-		recoveryFailed: (dir: string) =>
-			`Could not recover an interrupted recording. The raw audio is kept in ${dir}`,
+		recoveryFailed: (where: string) =>
+			`Could not fully recover an interrupted recording. The audio is kept at ${where}`,
+		recoveryShowFolder: "Show in Finder",
+		recoveryDiscard: "Discard",
 		silentDiscarded: "No speech detected — recording discarded",
 		autoTranscribeNotIndexed:
 			"Recording saved, but auto-transcription could not start (the file never appeared in the vault index). Transcribe it from the agenda.",

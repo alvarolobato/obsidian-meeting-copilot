@@ -1,7 +1,12 @@
 import { describe, it, expect } from "vitest";
 import {
 	computeWavPatch,
+	isClaimLive,
 	isHelperAlive,
+	isSessionHelperProcess,
+	parsePsLine,
+	parseSessionClaim,
+	type ProcessInfo,
 	newSessionId,
 	parseSessionManifest,
 	parseSessionResult,
@@ -54,46 +59,116 @@ describe("session manifest/result parsing", () => {
 			duration: 12,
 			reason: undefined,
 		});
+		expect(parseSessionResult('{"status":"stopped","file":"/v/a.m4a","unreadable":["/w/mic.wav",3]}')?.unreadable).toEqual([
+			"/w/mic.wav",
+		]);
 		expect(parseSessionResult('{"status":"error","file":"/v/a.m4a"}')).toBeNull();
 		expect(parseSessionResult('{"status":"stopped"}')).toBeNull();
 		expect(parseSessionResult("{")).toBeNull();
 	});
 });
 
+describe("parsePsLine", () => {
+	it("parses lstart + command", () => {
+		const info = parsePsLine(
+			"Tue Dec 15 08:35:50 2026     /vault/plugins/mc/system-recorder start --output /v/a.m4a --work-dir /w/s1"
+		);
+		expect(info?.startedAtMs).toBe(new Date(2026, 11, 15, 8, 35, 50).getTime());
+		expect(info?.command).toBe("/vault/plugins/mc/system-recorder start --output /v/a.m4a --work-dir /w/s1");
+	});
+
+	it("rejects junk", () => {
+		expect(parsePsLine("")).toBeNull();
+		expect(parsePsLine("Tue Foo 15 08:35:50 2026 x")).toBeNull();
+	});
+});
+
+describe("isSessionHelperProcess", () => {
+	const start = new Date(2026, 11, 15, 8, 35, 50).getTime();
+	const info = (command: string, startedAtMs = start) => ({ startedAtMs, command });
+	const cmd = "/My Vault/plugins/mc/system-recorder start --output /v/a b.m4a --stop-file /t/s --split --work-dir /w/s1";
+
+	it("accepts this session's helper (spaces in paths are fine)", () => {
+		expect(isSessionHelperProcess(info(cmd), { dir: "/w/s1", subcommand: "start", expectedStartMs: start + 2000 })).toBe(true);
+	});
+
+	it("rejects another session's helper, a prefix-matching folder, or a transcribe run", () => {
+		expect(isSessionHelperProcess(info(cmd), { dir: "/w/s", subcommand: "start" })).toBe(false);
+		expect(isSessionHelperProcess(info(cmd), { dir: "/w/s2", subcommand: "start" })).toBe(false);
+		expect(
+			isSessionHelperProcess(info("/p/system-recorder transcribe --manifest /w/s1/m.json"), { dir: "/w/s1", subcommand: "start" })
+		).toBe(false);
+		expect(isSessionHelperProcess(info(cmd), { dir: "/w/s1", subcommand: "recover" })).toBe(false);
+	});
+
+	it("rejects an unrelated executable and a reused pid that started much later", () => {
+		expect(isSessionHelperProcess(info("/bin/zsh start --work-dir /w/s1"), { dir: "/w/s1", subcommand: "start" })).toBe(false);
+		expect(
+			isSessionHelperProcess(info(cmd, start + 3600_000), { dir: "/w/s1", subcommand: "start", expectedStartMs: start })
+		).toBe(false);
+	});
+});
+
 describe("isHelperAlive", () => {
-	const alive = { kill: () => undefined, currentBootEpochMs: 500_000 };
-	const dead = {
-		kill: () => {
-			throw Object.assign(new Error("ESRCH"), { code: "ESRCH" });
-		},
-		currentBootEpochMs: 500_000,
+	const dir = "/w/s1";
+	const live = {
+		startedAtMs: 1000,
+		command: "/p/system-recorder start --output /v/a.m4a --work-dir /w/s1",
 	};
-
-	it("is alive when the pid exists in the same boot", () => {
-		expect(isHelperAlive(manifest, alive)).toBe(true);
+	const deps = (inspect: ProcessInfo | null, boot = 500_000) => ({
+		inspect: () => inspect,
+		currentBootEpochMs: boot,
 	});
 
-	it("is dead when the pid is gone", () => {
-		expect(isHelperAlive(manifest, dead)).toBe(false);
+	it("is alive only when the pid is verifiably this session's helper", () => {
+		expect(isHelperAlive(manifest, dir, deps(live))).toBe(true);
+		expect(isHelperAlive(manifest, dir, deps(null))).toBe(false);
+		expect(isHelperAlive(manifest, dir, deps({ ...live, command: "/usr/bin/vim notes" }))).toBe(false);
 	});
 
-	it("treats EPERM (exists, not ours) as alive", () => {
-		const eperm = {
-			kill: () => {
-				throw Object.assign(new Error("EPERM"), { code: "EPERM" });
-			},
-			currentBootEpochMs: 500_000,
-		};
-		expect(isHelperAlive(manifest, eperm)).toBe(true);
-	});
-
-	it("is dead for a pid from a previous boot, even if that pid exists now", () => {
-		expect(isHelperAlive(manifest, { ...alive, currentBootEpochMs: 9_000_000 })).toBe(false);
+	it("is dead for a pid from a previous boot", () => {
+		expect(isHelperAlive(manifest, dir, deps(live, 9_000_000))).toBe(false);
 	});
 
 	it("is dead without a usable pid", () => {
-		expect(isHelperAlive({ ...manifest, helperPid: null }, alive)).toBe(false);
-		expect(isHelperAlive({ ...manifest, helperPid: 1 }, alive)).toBe(false);
+		expect(isHelperAlive({ ...manifest, helperPid: null }, dir, deps(live))).toBe(false);
+		expect(isHelperAlive({ ...manifest, helperPid: 1 }, dir, deps(live))).toBe(false);
+	});
+});
+
+describe("isClaimLive", () => {
+	const self = { pid: 100, instanceId: "me" };
+	const base = { ownerPid: 100, instanceId: "me", bootEpochMs: 500_000, claimedAt: 1, recoverPid: null };
+	const deps = (over: Partial<{ inspect: (pid: number) => ProcessInfo | null; pidExists: (pid: number) => boolean }> = {}) => ({
+		inspect: () => null,
+		pidExists: () => true,
+		currentBootEpochMs: 500_000,
+		...over,
+	});
+
+	it("our own claim binds", () => {
+		expect(isClaimLive(base, self, "/w/s1", deps())).toBe(true);
+	});
+
+	it("an unloaded predecessor in this process is stale…", () => {
+		expect(isClaimLive({ ...base, instanceId: "old" }, self, "/w/s1", deps())).toBe(false);
+	});
+
+	it("…unless its recover child is verifiably still running", () => {
+		const inspect = () => ({ startedAtMs: 0, command: "/p/system-recorder recover --work-dir /w/s1 --output /v/x.m4a" });
+		expect(isClaimLive({ ...base, instanceId: "old", recoverPid: 55 }, self, "/w/s1", deps({ inspect }))).toBe(true);
+	});
+
+	it("another live process binds; a dead one or an earlier boot doesn't", () => {
+		expect(isClaimLive({ ...base, ownerPid: 200 }, self, "/w/s1", deps())).toBe(true);
+		expect(isClaimLive({ ...base, ownerPid: 200 }, self, "/w/s1", deps({ pidExists: () => false }))).toBe(false);
+		expect(isClaimLive({ ...base, ownerPid: 200, bootEpochMs: 1 }, self, "/w/s1", deps())).toBe(false);
+	});
+
+	it("parses claims", () => {
+		expect(parseSessionClaim(JSON.stringify(base))).toEqual(base);
+		expect(parseSessionClaim("{}")).toBeNull();
+		expect(parseSessionClaim("x")).toBeNull();
 	});
 });
 
@@ -105,19 +180,47 @@ describe("planSessionAction", () => {
 		mixFile: null,
 		helperAlive: false,
 		resultFileExists: false,
+		recordingExists: false,
+		claimedElsewhere: false,
+		transcribed: false,
+		failure: null,
+		ageMs: 0,
 		...over,
 	});
 	const result = { status: "stopped" as const, file: "/vault/Meetings/Recordings/a.m4a" };
 
-	it("skips unreadable manifests and other vaults", () => {
+	it("skips unreadable manifests (until stale) and other vaults, silently", () => {
 		expect(planSessionAction(snap({ manifest: null }), "/vault")).toEqual({ kind: "skip", reason: "invalid" });
+		expect(planSessionAction(snap({ manifest: null, ageMs: 8 * 24 * 3600_000 }), "/vault")).toEqual({
+			kind: "discard",
+			reason: "invalid-stale",
+		});
 		expect(planSessionAction(snap({}), "/other")).toEqual({ kind: "skip", reason: "foreign-vault" });
+	});
+
+	it("leaves a folder claimed by another live instance alone", () => {
+		expect(planSessionAction(snap({ claimedElsewhere: true, rawStreamBytes: 1e7 }), "/vault")).toEqual({
+			kind: "skip",
+			reason: "claimed",
+		});
+	});
+
+	it("keeps failed/partial sessions for the user", () => {
+		expect(
+			planSessionAction(snap({ failure: { at: 1, message: "x" }, transcribed: true }), "/vault")
+		).toEqual({ kind: "skip", reason: "failed" });
+	});
+
+	it("removes a session whose take was already transcribed (never re-transcribes)", () => {
+		expect(
+			planSessionAction(snap({ transcribed: true, result, resultFileExists: true }), "/vault")
+		).toEqual({ kind: "discard", reason: "done" });
 	});
 
 	it("adopts a finished take whose file exists, even if the helper pid looks alive", () => {
 		expect(
-			planSessionAction(snap({ result, resultFileExists: true, helperAlive: true }), "/vault")
-		).toEqual({ kind: "adopt", resultFile: result.file });
+			planSessionAction(snap({ result: { ...result, unreadable: ["/w/mic.wav"] }, resultFileExists: true, helperAlive: true }), "/vault")
+		).toEqual({ kind: "adopt", resultFile: result.file, unreadable: ["/w/mic.wav"] });
 	});
 
 	it("waits while the helper is still running", () => {
@@ -128,7 +231,6 @@ describe("planSessionAction", () => {
 
 	it("recovers raw streams a dead helper left behind", () => {
 		expect(planSessionAction(snap({ rawStreamBytes: 10_000_000 }), "/vault")).toEqual({ kind: "recover" });
-		// A result whose file has since vanished falls back to raw recovery.
 		expect(
 			planSessionAction(snap({ result, resultFileExists: false, rawStreamBytes: 10_000_000 }), "/vault")
 		).toEqual({ kind: "recover" });
@@ -141,8 +243,19 @@ describe("planSessionAction", () => {
 		});
 	});
 
+	it("adopts the recording at its vault path when only the result marker is missing", () => {
+		expect(planSessionAction(snap({ recordingExists: true }), "/vault")).toEqual({
+			kind: "adopt",
+			resultFile: "/vault/Meetings/Recordings/2026-12-15 0800 Day 2.m4a",
+			unreadable: [],
+		});
+	});
+
 	it("discards a session with nothing salvageable (header-only streams)", () => {
-		expect(planSessionAction(snap({ rawStreamBytes: 4096 }), "/vault")).toEqual({ kind: "discard" });
+		expect(planSessionAction(snap({ rawStreamBytes: 4096 }), "/vault")).toEqual({
+			kind: "discard",
+			reason: "empty",
+		});
 	});
 });
 
@@ -218,6 +331,13 @@ describe("computeWavPatch", () => {
 	it("overrides a stale non-zero size too", () => {
 		const wav = killedWav({ dataBytes: 9000, declaredData: 2000 });
 		expect(computeWavPatch(wav, wav.length)?.dataSize).toBe(9000);
+	});
+
+	it("keeps whole frames after clamping a >4 GB stream", () => {
+		const wav = killedWav({ dataBytes: 0 });
+		const patch = computeWavPatch(wav, 2 ** 32 + 1000);
+		expect(patch?.dataSize).toBe(0xffffffff - 44 - 1);
+		expect((patch?.dataSize ?? 1) % 2).toBe(0);
 	});
 
 	it("returns null for non-WAV or a header without data", () => {
