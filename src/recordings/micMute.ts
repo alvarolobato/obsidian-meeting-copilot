@@ -6,7 +6,8 @@
  * Precedence, kept deliberately simple and predictable:
  *  - Effective state = the manual override if one is set, else Zoom's state
  *    (muted only when Zoom says "muted"; unknown/no-permission = mic live).
- *  - A click sets a manual override to the opposite of what's shown.
+ *  - A click sets a manual override to the opposite of what's shown, and
+ *    re-baselines flip detection on Zoom's state at that moment.
  *  - The override lasts until Zoom's detected state next flips between
  *    muted and unmuted (compared with the last definite state, so a brief
  *    "unknown" in between doesn't hide a flip) — from then on Zoom is
@@ -61,7 +62,12 @@ export function onZoomState(state: MicMuteState, zoom: ZoomMuteState): MicMuteSt
 
 /** A user click/command: override to the opposite of the current effective state. */
 export function toggleMicMute(state: MicMuteState): MicMuteState {
-    return { ...state, manual: !isMicMuted(state) };
+    // Re-baseline flip detection on Zoom's *current* state: the override must
+    // survive until Zoom changes after the click, not be cleared by a change
+    // relative to some older state (e.g. muted → call ends → manual mute →
+    // join unmuted must keep the manual mute).
+    const current = state.zoom === "muted" || state.zoom === "unmuted" ? state.zoom : null;
+    return { ...state, manual: !isMicMuted(state), lastDefinite: current };
 }
 
 export function micMuteSource(state: MicMuteState): MicMuteSource {

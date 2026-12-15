@@ -2,11 +2,18 @@ import { describe, expect, it, vi } from "vitest";
 import { MicMuteController, type MicMuteDeps } from "./micMuteController";
 
 function setup(writeOk = true) {
+    const timers: Array<() => void> = [];
     const deps = {
         writeControl: vi.fn<MicMuteDeps["writeControl"]>(() => writeOk),
         render: vi.fn<MicMuteDeps["render"]>(),
         onWriteFailed: vi.fn(),
         onPermissionNeeded: vi.fn(),
+        setTimer: (fn: () => void) => timers.push(fn),
+        clearTimer: (id: number) => {
+            timers[id - 1] = () => undefined;
+        },
+        /** Fire the latest pending settle timer. */
+        settle: () => timers[timers.length - 1]?.(),
     };
     const c = new MicMuteController(deps);
     c.reset(true);
@@ -64,5 +71,40 @@ describe("MicMuteController", () => {
         expect(c.muted).toBe(true);
         c.reset(true);
         expect(c.muted).toBe(false);
+    });
+
+    it("keeps what it learned about Zoom when a write fails", () => {
+        const { c, deps } = setup();
+        c.onZoomStatus("unmuted");
+        c.toggle(); // manual mute (write ok)
+        deps.writeControl.mockReturnValue(false);
+        c.onZoomStatus("muted"); // flip → wants "auto", write fails
+        expect(deps.onWriteFailed).toHaveBeenCalledOnce();
+        // Override kept, but Zoom's new state is remembered: the indicator
+        // still shows muted, and the source is the override.
+        expect(c.muted).toBe(true);
+        expect(deps.render).toHaveBeenLastCalledWith({ muted: true, source: "manual" });
+        // The next Zoom flip is measured from "muted", so it still clears.
+        deps.writeControl.mockReturnValue(true);
+        c.onZoomStatus("unmuted");
+        expect(deps.writeControl).toHaveBeenLastCalledWith("auto");
+        expect(c.muted).toBe(false);
+    });
+
+    it("repaints from the helper's report when it disagrees after settling", () => {
+        const { c, deps } = setup();
+        c.toggle(); // plugin expects muted
+        c.onMicStatus(false); // helper says it's still live
+        deps.settle();
+        expect(deps.render).toHaveBeenLastCalledWith({ muted: false, source: "manual" });
+    });
+
+    it("doesn't repaint when the helper agrees", () => {
+        const { c, deps } = setup();
+        c.toggle();
+        c.onMicStatus(true);
+        deps.render.mockClear();
+        deps.settle();
+        expect(deps.render).not.toHaveBeenCalled();
     });
 });

@@ -198,6 +198,8 @@ export class Recorder {
 
     onStatus: ((status: RecorderStatus) => void) | null = null;
     onError: ((message: string) => void) | null = null;
+    /** Fired once the stop-file is written (the helper starts finalizing). */
+    onStopRequested: (() => void) | null = null;
 
     constructor(opts?: {
         writeStopFile?: (path: string, data: string) => void;
@@ -221,7 +223,9 @@ export class Recorder {
      * timeline aligned). Returns false when not recording or the write failed.
      */
     setMicControl(command: MicControlCommand): boolean {
-        if (!this._isRecording || !this.controlFilePath) return false;
+        // Not once a stop is requested: the helper is finalizing and mute
+        // changes can no longer matter (or be confirmed).
+        if (!this._isRecording || this.stopSignaled || !this.controlFilePath) return false;
         try {
             this.writeControlFile(this.controlFilePath, command);
             log("mic control requested", { session: this.sessionId, command });
@@ -269,7 +273,8 @@ export class Recorder {
         this.stopSignaled = false;
     }
 
-    start(binaryPath: string, outputPath: string, opts?: RecorderStartOptions): void {
+    /** Returns true when a helper was spawned (false: a run is still active). */
+    start(binaryPath: string, outputPath: string, opts?: RecorderStartOptions): boolean {
         if (this._isRecording) {
             // A start slipped past the caller's own guard while a prior run was
             // still finalizing — log it, since the caller may have already
@@ -278,7 +283,7 @@ export class Recorder {
                 session: this.sessionId,
                 outputPath,
             });
-            return;
+            return false;
         }
 
         const stopFile = path.join(
@@ -401,6 +406,7 @@ export class Recorder {
             });
             this.onError?.(err.message);
         });
+        return true;
     }
 
     stop(): void {
@@ -417,6 +423,7 @@ export class Recorder {
             try {
                 this.writeStopFile(this.stopFilePath, "stop");
                 this.stopSignaled = true;
+                this.onStopRequested?.();
             } catch (e) {
                 // If /tmp is unwritable, try to terminate the helper so the UI
                 // is not stuck in a recording state (#127).

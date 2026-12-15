@@ -22,7 +22,17 @@ export interface MicMuteDeps {
     /** Following Zoom needs Accessibility; called at most once per controller. */
     onPermissionNeeded: () => void;
     log?: (event: string, data: Record<string, unknown>) => void;
+    /** Timer seam (tests); defaults to window.setTimeout/clearTimeout. */
+    setTimer?: (fn: () => void, ms: number) => number;
+    clearTimer?: (id: number) => void;
 }
+
+/**
+ * How long the helper may lag the plugin before the indicator is repainted
+ * from the helper's own report. Generous: a manual change lands within one
+ * 250 ms control-file poll.
+ */
+export const MIC_SETTLE_MS = 1500;
 
 /**
  * The plugin-side mic-mute owner for the running recording (#178): keeps the
@@ -33,6 +43,9 @@ export interface MicMuteDeps {
 export class MicMuteController {
     private state: MicMuteState = initialMicMuteState(false);
     private permissionNoticeShown = false;
+    /** What the helper last confirmed it's doing (it starts live). */
+    private helperMuted = false;
+    private settleTimer: number | null = null;
 
     constructor(private readonly deps: MicMuteDeps) {}
 
@@ -43,7 +56,14 @@ export class MicMuteController {
     /** A new recording: mic live, no override. Repaints. */
     reset(followZoom: boolean): void {
         this.state = initialMicMuteState(followZoom);
+        this.helperMuted = false;
+        this.cancelSettle();
         this.render();
+    }
+
+    /** Recording over: drop the pending reconciliation. */
+    dispose(): void {
+        this.cancelSettle();
     }
 
     /** Ribbon click / command. */
@@ -70,24 +90,57 @@ export class MicMuteController {
      */
     onMicStatus(muted: unknown): void {
         if (typeof muted !== "boolean") return;
+        this.helperMuted = muted;
         this.deps.log?.("mic mute applied", { muted, expected: this.muted });
+        this.scheduleSettle();
     }
 
     render(): void {
         this.deps.render({ muted: this.muted, source: micMuteSource(this.state) });
     }
 
+    /**
+     * After the helper has had time to apply the latest change, make the
+     * indicator tell the truth about what's being recorded: if the helper's
+     * last confirmation disagrees with the plugin's expectation, paint the
+     * helper's state.
+     */
+    private scheduleSettle(): void {
+        this.cancelSettle();
+        const set = this.deps.setTimer ?? ((fn, ms) => window.setTimeout(fn, ms));
+        this.settleTimer = set(() => {
+            this.settleTimer = null;
+            if (this.helperMuted === this.muted) return;
+            this.deps.log?.("mic mute mismatch; showing helper state", {
+                helper: this.helperMuted,
+                expected: this.muted,
+            });
+            this.deps.render({ muted: this.helperMuted, source: micMuteSource(this.state) });
+        }, MIC_SETTLE_MS);
+    }
+
+    private cancelSettle(): void {
+        if (this.settleTimer === null) return;
+        const clear = this.deps.clearTimer ?? ((id) => window.clearTimeout(id));
+        clear(this.settleTimer);
+        this.settleTimer = null;
+    }
+
     private adopt(next: MicMuteState): void {
         const prevCommand = micControlCommand(this.state);
         const nextCommand = micControlCommand(next);
         if (nextCommand !== prevCommand && !this.deps.writeControl(nextCommand)) {
-            // The helper never got it: keep the old state so the indicator
-            // keeps telling the truth about what's being recorded.
+            // The helper never got it: keep the old override (the command is
+            // derived from it alone) so the indicator tells the truth, but keep
+            // what we learned about Zoom.
             this.deps.onWriteFailed();
+            this.state = { ...next, manual: this.state.manual };
             this.render();
             return;
         }
         this.state = next;
         this.render();
+        // A state change the helper should confirm: check it did.
+        this.scheduleSettle();
     }
 }

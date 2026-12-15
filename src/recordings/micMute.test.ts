@@ -120,4 +120,22 @@ describe("classifyZoomMenuTitles", () => {
     it("doesn't match look-alikes", () => {
         expect(classifyZoomMenuTitles(["Mute audio for all", "Unmute audio of participant"])).toBe("unknown");
     });
+
+    it("a click re-baselines flip detection (muted → call ends → manual mute → join unmuted)", () => {
+        const s = toggleMicMute(apply(initialMicMuteState(true), "muted", "unknown"));
+        expect(isMicMuted(s)).toBe(true);
+        expect(s.lastDefinite).toBeNull();
+        const joined = onZoomState(s, "unmuted");
+        expect(joined.manual).toBe(true);
+        expect(isMicMuted(joined)).toBe(true);
+    });
+
+    it("a click during a call baselines on the current Zoom state", () => {
+        const s = toggleMicMute(apply(initialMicMuteState(true), "unmuted", "muted"));
+        expect(s.lastDefinite).toBe("muted");
+        expect(isMicMuted(s)).toBe(false);
+        // Zoom unchanged → override holds; Zoom flips → cleared.
+        expect(onZoomState(s, "muted").manual).toBe(false);
+        expect(onZoomState(s, "unmuted").manual).toBeNull();
+    });
 });

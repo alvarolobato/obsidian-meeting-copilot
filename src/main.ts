@@ -638,7 +638,7 @@ export default class SystemRecordingPlugin extends Plugin {
             id: "toggle-mic-mute",
             name: t().commands.toggleMicMute,
             checkCallback: (checking) => {
-                if (!this.recorder.isRecording) return false;
+                if (!this.recorder.isRecording || this.recorder.hasStopBeenSignaled) return false;
                 if (!checking) this.toggleMicMute();
                 return true;
             },
@@ -797,6 +797,12 @@ export default class SystemRecordingPlugin extends Plugin {
         // Recorder callbacks
         this.recorder.onStatus = (status: RecorderStatus) =>
             this.handleStatus(status);
+        // Once a stop is requested the helper is finalizing: mute changes no
+        // longer apply, so hide the indicator rather than offer a dead toggle.
+        this.recorder.onStopRequested = () => {
+            this.micMute.dispose();
+            this.micMuteRibbonEl?.addClass("system-recording-hidden");
+        };
         this.recorder.onError = (message: string) => {
             this.notifyRecordingError(message);
             // Fatal failures (spawn error / non-zero exit / terminal "error"
@@ -1406,14 +1412,16 @@ export default class SystemRecordingPlugin extends Plugin {
                 // one fresh chance to deep-link to System Settings.
                 this.screenSettingsOpened = false;
                 const inputDeviceUid = await this.resolveInputDeviceUid(binaryPath);
-                // Every recording starts with the mic live and no override.
-                this.micMute.reset(this.settings.followZoomMute);
-                this.recorder.start(binaryPath, absolutePath, {
+                const spawned = this.recorder.start(binaryPath, absolutePath, {
                     split: this.shouldSeparateSpeakers(),
                     format,
                     inputDeviceUid,
                     followZoomMute: this.settings.followZoomMute,
                 });
+                // Every recording starts with the mic live and no override —
+                // but only a recording that actually started (a start that hit
+                // a still-finalizing run must not wipe that run's state).
+                if (spawned) this.micMute.reset(this.settings.followZoomMute);
                 this.recordingStartTime = Date.now();
                 this.maxRecordingCancelled = false;
                 this.silenceCancelled = false;
@@ -7442,11 +7450,12 @@ export default class SystemRecordingPlugin extends Plugin {
         }
         this.micMuteRibbonEl?.toggleClass("system-recording-hidden", !recording);
         if (recording) this.micMute.render();
+        else this.micMute.dispose();
     }
 
     /** Ribbon click / command: manual override to the opposite of what's shown (#178). */
     private toggleMicMute(): void {
-        if (!this.recorder.isRecording) {
+        if (!this.recorder.isRecording || this.recorder.hasStopBeenSignaled) {
             new Notice(t().micMute.muteFailed);
             return;
         }

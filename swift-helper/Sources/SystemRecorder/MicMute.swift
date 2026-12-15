@@ -32,6 +32,7 @@ enum ZoomMuteState: String {
     case muted
     case unmuted
     /// Zoom not running, not in a call, or menu titles we don't recognize.
+    /// (A *failed* read is never reported as unknown — see ZoomProbeResult.)
     case unknown
     /// Zoom is running but Obsidian (the responsible process) lacks the
     /// Accessibility grant. Never reported when Zoom isn't running, so users
@@ -62,25 +63,41 @@ enum ZoomMenuClassifier {
     }
 }
 
+/// One probe outcome. `failed` (an AX error, timeout or the walk deadline) is
+/// kept apart from `absent` (the walk completed and no mute item exists), so a
+/// transient Accessibility hiccup never reads as "call ended" — which in
+/// "auto" mode would un-mute the mic (fail-open).
+enum ZoomProbeResult: Equatable {
+    case definite(ZoomMuteState)   // .muted or .unmuted
+    case absent                    // Zoom running, no mute item (no call)
+    case notRunning
+    case noPermission
+    case failed
+}
+
 /// Stateful so it can remember which menu held the mute item and query only
 /// that one on later polls (a full menu-bar walk is ~10× the AX calls).
 final class ZoomMuteProbe {
     static let bundleIdentifier = "us.zoom.xos"
     /// Per-element AX messaging timeout (the AX default is ~6 s).
     private static let elementTimeout: Float = 0.3
-    /// Whole-walk budget: stop walking and report "unknown" past this.
+    /// Whole-walk budget, checked before every AX call: past it the walk
+    /// stops and the poll counts as `failed`.
     private static let walkDeadline: TimeInterval = 0.8
 
-    private var cachedPid: pid_t?
+    private(set) var cachedPid: pid_t?
     private var cachedMenu: AXUIElement?
+    /// Per-walk state: the deadline and whether any AX call failed.
+    private var deadline = Date.distantFuture
+    private var walkFailed = false
 
-    func read() -> ZoomMuteState {
-        // Zoom first: no Zoom → "unknown", never "no-permission".
+    func read() -> ZoomProbeResult {
+        // Zoom first: no Zoom → notRunning, never noPermission.
         guard let app = NSRunningApplication
             .runningApplications(withBundleIdentifier: Self.bundleIdentifier)
             .first(where: { !$0.isTerminated }) else {
             invalidate()
-            return .unknown
+            return .notRunning
         }
         guard AXIsProcessTrusted() else {
             invalidate()
@@ -89,32 +106,35 @@ final class ZoomMuteProbe {
         let pid = app.processIdentifier
         if pid != cachedPid { invalidate() }
         cachedPid = pid
-        let deadline = Date().addingTimeInterval(Self.walkDeadline)
+        deadline = Date().addingTimeInterval(Self.walkDeadline)
+        walkFailed = false
 
         // Fast path: only the menu that held the mute item last time.
         if let menu = cachedMenu {
-            let state = ZoomMenuClassifier.classify(titles(in: menu, deadline: deadline))
-            if state != .unknown { return state }
+            let state = ZoomMenuClassifier.classify(titles(in: menu))
+            if walkFailed { return .failed }
+            if state != .unknown { return .definite(state) }
             cachedMenu = nil // call ended or menus changed; rediscover below
         }
 
         let axApp = AXUIElementCreateApplication(pid)
-        AXUIElementSetMessagingTimeout(axApp, Self.elementTimeout)
         guard let menuBar: AXUIElement = attribute(axApp, kAXMenuBarAttribute) else {
-            return .unknown
+            return walkFailed ? .failed : .absent
         }
         for barItem in children(menuBar) {
+            if walkFailed { return .failed }
             // Each menu bar item has a single AXMenu child holding the items.
             for menu in children(barItem) {
-                guard Date() < deadline else { return .unknown }
-                let state = ZoomMenuClassifier.classify(titles(in: menu, deadline: deadline))
+                if walkFailed { return .failed }
+                let state = ZoomMenuClassifier.classify(titles(in: menu))
+                if walkFailed { return .failed }
                 if state != .unknown {
                     cachedMenu = menu
-                    return state
+                    return .definite(state)
                 }
             }
         }
-        return .unknown
+        return walkFailed ? .failed : .absent
     }
 
     private func invalidate() {
@@ -122,10 +142,10 @@ final class ZoomMuteProbe {
         cachedMenu = nil
     }
 
-    private func titles(in menu: AXUIElement, deadline: Date) -> [String] {
+    private func titles(in menu: AXUIElement) -> [String] {
         var out: [String] = []
         for item in children(menu) {
-            guard Date() < deadline else { break }
+            if walkFailed { break }
             if let title: String = attribute(item, kAXTitleAttribute), !title.isEmpty {
                 out.append(title)
             }
@@ -133,13 +153,27 @@ final class ZoomMuteProbe {
         return out
     }
 
+    /// One bounded AX read. Past the deadline, or on an AX error other than
+    /// "no such value/attribute", the whole walk is marked failed.
     private func attribute<T>(_ element: AXUIElement, _ name: String) -> T? {
+        guard !walkFailed else { return nil }
+        guard Date() < deadline else {
+            walkFailed = true
+            return nil
+        }
         // Bound every element we touch, not only the app element.
         AXUIElementSetMessagingTimeout(element, Self.elementTimeout)
         var value: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(element, name as CFString, &value) == .success,
-              let value else { return nil }
-        return value as? T
+        let err = AXUIElementCopyAttributeValue(element, name as CFString, &value)
+        switch err {
+        case .success:
+            return value as? T
+        case .noValue, .attributeUnsupported:
+            return nil // genuinely absent
+        default:
+            walkFailed = true // timeout, cannotComplete, invalid element, …
+            return nil
+        }
     }
 
     private func children(_ element: AXUIElement) -> [AXUIElement] {
@@ -169,9 +203,10 @@ final class MicMuteController {
     private var zoomTimer: DispatchSourceTimer?
     private var lastControl: String?
     private var lastReportedZoom: ZoomMuteState?
-    /// Full menu walks while Zoom reports nothing are throttled to this period.
+    /// Full menu walks while no call is detected are throttled to this period.
     private let idleProbeInterval: TimeInterval = 3
     private var lastIdleProbe = Date.distantPast
+    private var idleThrottled = false
 
     init(mixer: AudioMixer, controlFilePath: String?, followZoom: Bool) {
         self.mixer = mixer
@@ -219,15 +254,33 @@ final class MicMuteController {
     }
 
     private func pollZoom() {
-        // While nothing is detected (no call / no Zoom), a full menu walk every
-        // second is wasted work; throttle it. A cached menu is cheap.
-        let detected = lastReportedZoom == .muted || lastReportedZoom == .unmuted
-        if !detected {
+        // While no call is detected (Zoom absent or not in a call), a full
+        // menu walk every second is wasted work; throttle it. Never throttle
+        // after a failure or while a call is detected.
+        if idleThrottled {
             let now = Date()
             guard now.timeIntervalSince(lastIdleProbe) >= idleProbeInterval else { return }
             lastIdleProbe = now
         }
-        let state = probe.read()
+        let state: ZoomMuteState
+        switch probe.read() {
+        case .definite(let s):
+            state = s
+            idleThrottled = false
+        case .absent, .notRunning:
+            state = .unknown
+            idleThrottled = true
+            lastIdleProbe = Date()
+        case .noPermission:
+            state = .noPermission
+            idleThrottled = true
+            lastIdleProbe = Date()
+        case .failed:
+            // Fail closed: keep the last state (a muted call stays muted)
+            // and retry next second.
+            idleThrottled = false
+            return
+        }
         guard state != lastReportedZoom else { return }
         lastReportedZoom = state
         // Report first so the plugin's indicator learns Zoom's state no later
@@ -239,19 +292,20 @@ final class MicMuteController {
         applyEffective()
     }
 
-    /// Recompute the effective mute from mode + Zoom state and apply it.
+    /// Recompute the effective mute from mode + Zoom state and apply it. The
+    /// lock is held across the mixer update and the report so the two queues
+    /// can't interleave and leave the mixer and the last "mic" line disagreeing.
     private func applyEffective() {
         lock.lock()
+        defer { lock.unlock() }
         let muted: Bool
         switch mode {
         case .muted: muted = true
         case .live: muted = false
         case .auto: muted = zoomState == .muted
         }
-        let changed = muted != effective
+        guard muted != effective else { return }
         effective = muted
-        lock.unlock()
-        guard changed else { return }
         mixer.setMicMuted(muted)
         emitJSON(["status": "mic", "muted": muted])
     }

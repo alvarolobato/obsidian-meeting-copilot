@@ -168,3 +168,35 @@ describe("parseStatusLines mute statuses (#178)", () => {
 		]);
 	});
 });
+
+describe("Recorder start/stop around mic control (#178)", () => {
+	function fakeProcess() {
+		const handlers = () => ({ on: vi.fn() });
+		return { stdout: handlers(), stderr: handlers(), on: vi.fn(), kill: vi.fn() };
+	}
+
+	afterEach(() => {
+		spawnMock.mockReset();
+	});
+
+	it("start reports whether it spawned", () => {
+		spawnMock.mockReturnValue(fakeProcess());
+		const recorder = new Recorder({ writeStopFile: vi.fn() });
+		expect(recorder.start("/bin/helper", "/vault/a.m4a", {})).toBe(true);
+		expect(recorder.start("/bin/helper", "/vault/b.m4a", {})).toBe(false);
+		expect(spawnMock).toHaveBeenCalledOnce();
+	});
+
+	it("refuses mic control once a stop is requested, and announces the stop", () => {
+		spawnMock.mockReturnValue(fakeProcess());
+		const writeControlFile = vi.fn();
+		const recorder = new Recorder({ writeStopFile: vi.fn(), writeControlFile });
+		const onStop = vi.fn();
+		recorder.onStopRequested = onStop;
+		recorder.start("/bin/helper", "/vault/a.m4a", {});
+		recorder.stop();
+		expect(onStop).toHaveBeenCalledOnce();
+		expect(recorder.setMicControl("muted")).toBe(false);
+		expect(writeControlFile).not.toHaveBeenCalled();
+	});
+});
