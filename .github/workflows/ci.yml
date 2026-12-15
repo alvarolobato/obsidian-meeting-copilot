@@ -26,7 +26,7 @@ jobs:
   # The release builds the Swift helper on macOS; verify it compiles on PRs too
   # so a broken helper can't pass CI and only fail at release time.
   swift:
-    runs-on: macos-14
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v5
       - run: npm run build:swift
