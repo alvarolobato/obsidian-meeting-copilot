@@ -15,7 +15,19 @@ import {
     RecordingFormat,
     listInputDevices,
     type InputDevice,
+    runRecover,
+    type RecoverRun,
 } from "./recorder";
+import * as os from "os";
+import {
+    isTransientRecoverFailure,
+    newSessionId,
+    planSessionAction,
+    sessionWorkRoot,
+    vaultRelative,
+    type SessionManifest,
+} from "./recordings/inProgress";
+import { InProgressSessions, moveFileDurably } from "./recordings/inProgressStore";
 import {
     AssetProvisioner,
     BinaryProvisioner,
@@ -78,6 +90,7 @@ import {
     scanMeetingNotes,
     templateStaticRoot,
     TRANSCRIPT_SEGMENT_SEPARATOR,
+    findNoteByEventId,
 } from "./notes/meetingNote";
 import {
     extractSection,
@@ -482,6 +495,32 @@ export default class SystemRecordingPlugin extends Plugin {
 	/** True while a stopped recording is still being linked/handled in attachRecording. */
 	private attaching = false;
 	/**
+	 * Durable in-progress session folders (quit/crash/reboot safety; see
+	 * recordings/inProgress.ts). Each recording keeps its raw audio there
+	 * instead of the OS temp folder, and a folder that outlives its plugin
+	 * instance is adopted on the next load.
+	 */
+	private sessions = new InProgressSessions(sessionWorkRoot(os.homedir()));
+	/** Session folder of the in-progress recording (null when idle). */
+	private currentSessionDir: string | null = null;
+	/** Session folders this instance is still handling; recovery skips them. */
+	private ownedSessions = new Set<string>();
+	/** Sessions that failed transiently during this load (retried on later loads). */
+	private failedThisLoad = new Set<string>();
+	/** A scan was requested while one was running: run again when it ends. */
+	private rescanRequested = false;
+	/** `recover` children this instance is running, by session folder. */
+	private recoverRuns = new Map<string, RecoverRun>();
+	/** Session folder of each take awaiting its fresh transcription, by recording vault path. */
+	private takeSessions = new Map<string, string>();
+	/** When an orphaned live helper was first asked to finish, by session folder. */
+	private waitingSince = new Map<string, number>();
+	/** Set once Obsidian is quitting or the plugin unloading: hand off, don't attach. */
+	private shuttingDown = false;
+	private recoveryScanTimer: number | null = null;
+	private recoveryScanAttempts = 0;
+	private recoveryRunning = false;
+	/**
 	 * Pending auto-transcribe waits, keyed by the recording's vault path. Each
 	 * waits for Obsidian's index to catch up to a just-written recording (index
 	 * lag; see {@link awaitIndexedFile}). A manual transcribe of the same file —
@@ -775,6 +814,39 @@ export default class SystemRecordingPlugin extends Plugin {
                 this.resetRecordingUi();
         };
 
+        // Quitting Obsidian mid-recording must not lose the meeting: stop the
+        // helper properly and give it a bounded window to finalize into the
+        // vault before the app exits. The take is then linked + transcribed by
+        // the next load's recovery scan (the durable session folder carries
+        // the note/recording info across the restart). Obsidian documents the
+        // quit event as best effort, so the helper also finalizes on its own
+        // when its parent process disappears.
+        this.registerEvent(
+            this.app.workspace.on("quit", (tasks) => {
+                this.shuttingDown = true;
+                if (!this.recorder.isRecording) return;
+                mcLog("recorder", "quit while recording: finalizing", {
+                    session: this.currentSessionDir,
+                });
+                tasks.add(() => this.stopForShutdown(15_000));
+            })
+        );
+
+        this.registerEvent(
+            this.app.vault.on("rename", (file, oldPath) => {
+                if (file instanceof TFile) this.onNoteRenamedForSessions(file, oldPath);
+            })
+        );
+
+        // Adopt any take an earlier Obsidian session left behind (quit, crash,
+        // plugin reload, reboot). Deferred so it never slows plugin load.
+        this.app.workspace.onLayoutReady(() => this.scheduleRecoveryScan(3_000));
+        this.addCommand({
+            id: "retry-interrupted-recordings",
+            name: t().commands.retryInterruptedRecordings,
+            callback: () => this.retryInterruptedRecordings(),
+        });
+
 		void this.updateScheduler();
 		requestNotificationPermission();
 		this.logNotificationEnvironment();
@@ -873,9 +945,22 @@ export default class SystemRecordingPlugin extends Plugin {
 
     onunload() {
         delete (window as unknown as Record<string, unknown>)._mcDev;
+        // Hand an in-progress take off to the next load's recovery scan rather
+        // than attaching it from a plugin instance that is going away: the
+        // helper finalizes into the vault and records the result in its
+        // durable session folder.
+        this.shuttingDown = true;
         if (this.recorder.isRecording) {
             this.recorder.stop();
         }
+        if (this.recoveryScanTimer !== null) {
+            window.clearTimeout(this.recoveryScanTimer);
+            this.recoveryScanTimer = null;
+        }
+        // A reloaded instance must not find a predecessor's recover still
+        // running on the same folder: stop ours (raw streams are only deleted
+        // after a successful mix, so a killed run stays recoverable).
+        this.abandonRecoveries();
         this.clearDurationTimer();
         this.clearActionStatus();
 		void this.directoryCache.flush();
@@ -1354,7 +1439,10 @@ export default class SystemRecordingPlugin extends Plugin {
                     adapter,
                     recFolder,
                     meeting.basename,
-                    format
+                    format,
+                    adapter instanceof FileSystemAdapter
+                        ? this.sessions.reservedStems(adapter.getBasePath())
+                        : undefined
                 );
                 this.currentMeetingNotePath = meeting.notePath;
                 this.currentMeetingNote = meeting.note ?? null;
@@ -1374,11 +1462,49 @@ export default class SystemRecordingPlugin extends Plugin {
                 // one fresh chance to deep-link to System Settings.
                 this.screenSettingsOpened = false;
                 const inputDeviceUid = await this.resolveInputDeviceUid(binaryPath);
+                const split = this.shouldSeparateSpeakers();
+                // Durable session folder: written BEFORE the helper spawns so
+                // a quit/crash/reboot at any point leaves enough on disk for
+                // the next load to adopt or rebuild the take.
+                const sessionDir = vaultBasePath
+                    ? this.createRecordingSession({
+                          version: 1,
+                          vaultBasePath,
+                          recordingPath: relativePath,
+                          notePath: meeting.notePath ?? null,
+                          eventId: meeting.eventId ?? null,
+                          format,
+                          split,
+                          startedAt: Date.now(),
+                          bootEpochMs: currentBootEpochMs(),
+                          helperPid: null,
+                      })
+                    : null;
+                if (sessionDir) this.ownedSessions.add(sessionDir);
+                const pidBefore = this.recorder.pid;
                 this.recorder.start(binaryPath, absolutePath, {
-                    split: this.shouldSeparateSpeakers(),
+                    split,
                     format,
                     inputDeviceUid,
+                    workDir: sessionDir ?? undefined,
                 });
+                // Whether start() actually spawned a helper: a new pid. (Works
+                // whether start() returns void or a boolean — an early
+                // "already recording" return leaves the previous pid, or none.)
+                const helperPid = this.recorder.pid;
+                const spawned = helperPid !== null && helperPid !== pidBefore;
+                if (sessionDir) {
+                    if (spawned) {
+                        this.currentSessionDir = sessionDir;
+                        this.sessions.setHelperPid(sessionDir, helperPid);
+                    } else {
+                        // Nothing will ever write to it: drop it rather than
+                        // leave a pid-less folder for recovery to puzzle over,
+                        // and keep the running take's session current.
+                        this.ownedSessions.delete(sessionDir);
+                        this.sessions.remove(sessionDir);
+                    }
+                }
                 this.recordingStartTime = Date.now();
                 this.maxRecordingCancelled = false;
                 this.silenceCancelled = false;
@@ -6013,8 +6139,21 @@ export default class SystemRecordingPlugin extends Plugin {
     private async launchTranscriber(
         recording: TFile,
         mode: TranscribeMode = "auto",
-        opts: { fresh?: boolean; enrichAfter?: boolean; note?: TFile } = {}
-    ): Promise<void> {
+        opts: {
+            fresh?: boolean;
+            enrichAfter?: boolean;
+            note?: TFile;
+            /**
+             * Insert the transcript into exactly this note instead of
+             * re-resolving the recording's owner (recovery already identified
+             * the meeting by event_id; a same-name note now at the old path
+             * must not receive it).
+             */
+            insertInto?: TFile;
+            /** Never auto-discard this take as silence (recovered takes). */
+            keepIfSilent?: boolean;
+        } = {}
+    ): Promise<TranscribeOutcome> {
         // "fresh" = the auto-transcribe fired right after a stop (vs. a manual
         // re-transcribe). The fresh path appends its transcript to any existing
         // one (so a new take extends the meeting) and may auto-discard an empty
@@ -6031,14 +6170,20 @@ export default class SystemRecordingPlugin extends Plugin {
             const { baseUrl: sttUrl, apiKey: sttKey } = this.effectiveSttCredentials();
             if (!sttUrl || !sttKey) {
                 new Notice(t().notices.transcribeNoEndpoint);
-                return;
+                return "skipped";
             }
         }
         // Dedupe overlapping runs (double-click, or auto-transcribe racing a
         // manual trigger) — each would cost an API call and write.
         if (this.taskQueue.has(recording.path)) {
             new Notice(t().notices.transcribeInProgress);
-            return;
+            // Follow the run already in flight rather than report "skipped":
+            // a recovered take's session must only settle on that run's real
+            // outcome (kept if shutdown cuts it off).
+            while (this.taskQueue.has(recording.path) && !this.shuttingDown) {
+                await new Promise((r) => window.setTimeout(r, 1000));
+            }
+            return this.shuttingDown ? "cancelled" : "done";
         }
         const label = this.transcribeLabelFor(recording);
         // A run already occupies the single slot, so this one will wait; say so.
@@ -6061,7 +6206,9 @@ export default class SystemRecordingPlugin extends Plugin {
                     label,
                     mode,
                     signal,
-                    fresh
+                    fresh,
+                    opts.insertInto,
+                    opts.keepIfSilent
                 );
             },
         });
@@ -6093,14 +6240,15 @@ export default class SystemRecordingPlugin extends Plugin {
 
         try {
             await transcribeDone;
+            return "done";
         } catch (e) {
             // Cancellation is expected; other failures were already surfaced with
             // their own notice/status inside transcribeToNote.
-            if (!(e instanceof TaskCancelledError)) {
-                mcLog("transcribe", "transcription failed", {
-                    error: e instanceof Error ? e.message : String(e),
-                });
-            }
+            if (e instanceof TaskCancelledError) return "cancelled";
+            mcLog("transcribe", "transcription failed", {
+                error: e instanceof Error ? e.message : String(e),
+            });
+            return "done";
         }
     }
 
@@ -6343,7 +6491,9 @@ export default class SystemRecordingPlugin extends Plugin {
         label: string,
         mode: TranscribeMode,
         signal: AbortSignal,
-        fresh = false
+        fresh = false,
+        insertInto?: TFile,
+        keepIfSilent = false
     ): Promise<{ note: TFile; transcript: string } | null> {
         const res = await this.transcribeTakeToText(recording, label, mode, signal);
         if (res.kind === "empty") {
@@ -6356,6 +6506,7 @@ export default class SystemRecordingPlugin extends Plugin {
             // miss, not silence — keep the audio rather than discard it.
             if (
                 fresh &&
+                !keepIfSilent &&
                 this.settings.discardSilentRecordings &&
                 !(await this.recordingHasSpeech(recording))
             ) {
@@ -6395,7 +6546,8 @@ export default class SystemRecordingPlugin extends Plugin {
                 transcription: finalText,
                 file: null,
             },
-            fresh
+            fresh,
+            insertInto
         );
         console.warn(
             `[Meeting Copilot][transcribe] "${recording.name}" completed: note ${
@@ -6407,6 +6559,13 @@ export default class SystemRecordingPlugin extends Plugin {
         if (!result.note) {
             new Notice(t().notices.transcribeNoNote(recording.basename));
             return null;
+        }
+        // Commit point for an interrupted-recording session: the take's
+        // transcript is in the note, so a later load must never append it again
+        // — even if shutdown lands before the session folder is removed.
+        if (fresh) {
+            const sessionDir = this.takeSessions.get(recording.path);
+            if (sessionDir) this.sessions.markTranscribed(sessionDir);
         }
         // The .me/.them/.speech sidecars are left in place: a later manual
         // re-transcribe reuses them, and the retention sweep ages them out
@@ -7099,6 +7258,21 @@ export default class SystemRecordingPlugin extends Plugin {
 
     private handleStatus(status: RecorderStatus) {
         if (status.status === "stopped") {
+            if (status.file && this.shuttingDown && this.currentSessionDir) {
+                // Obsidian is quitting / the plugin unloading: the helper has
+                // finalized the take and recorded it in its session folder;
+                // the next load links + transcribes it (a transcription
+                // started now would just be cut off).
+                mcLog("recorder", "stopped during shutdown: deferring to recovery", {
+                    file: status.file,
+                });
+                this.currentSessionDir = null;
+                return;
+            }
+            // Without a session folder (it couldn't be created) nothing would
+            // carry this take across the restart, so link it now even while
+            // shutting down — attachRecording queues no transcription on a
+            // dying instance; the take can be transcribed from the note.
             if (status.file) {
                 this.clearDurationTimer();
                 this.updateRibbonIcon(false);
@@ -7278,10 +7452,660 @@ export default class SystemRecordingPlugin extends Plugin {
     }
 
     /** Returns all recording UI/state to idle after a stop or failure. */
+    // MARK: - Durable sessions & interrupted-recording recovery
+
+    /** Creates the durable session folder for a starting recording (null on failure). */
+    private createRecordingSession(manifest: SessionManifest): string | null {
+        try {
+            return this.sessions.create(newSessionId(Date.now()), manifest);
+        } catch (e) {
+            // Never block a recording on this: fall back to the helper's
+            // legacy temp layout (no reboot safety for this take).
+            mcLog("recorder", "could not create session folder", {
+                root: this.sessions.root,
+                error: e instanceof Error ? e.message : String(e),
+            });
+            return null;
+        }
+    }
+
+    /**
+     * Keeps a session's manifest pointing at its note when the note is
+     * renamed or moved mid-recording (or while its take awaits
+     * transcription), so recovery links the take to the right note.
+     */
+    private onNoteRenamedForSessions(file: TFile, oldPath: string): void {
+        const dirs = new Set(this.ownedSessions);
+        if (this.currentSessionDir) dirs.add(this.currentSessionDir);
+        for (const dir of dirs) {
+            this.sessions.updateManifest(dir, (m) =>
+                m.notePath === oldPath ? { ...m, notePath: file.path } : m
+            );
+        }
+    }
+
+    /**
+     * Settles a session this instance handed off, by outcome rather than by
+     * whether we are shutting down: once the take's fresh transcription
+     * reached a terminal outcome (or was never going to run) the folder is
+     * marked transcribed and removed, so the next load can never re-run a
+     * finished transcription (a duplicate transcript). Only a transcription
+     * cut off by quit/unload keeps the folder for the next load to resume.
+     * A user cancel is the user's call: settled too.
+     */
+    private settleSession(dir: string | null, outcome: TranscribeOutcome | "linked"): void {
+        if (!dir) return;
+        this.ownedSessions.delete(dir);
+        for (const [rec, d] of this.takeSessions) if (d === dir) this.takeSessions.delete(rec);
+        if (outcome === "cancelled" && this.shuttingDown) return;
+        this.sessions.markTranscribed(dir);
+        this.sessions.remove(dir);
+    }
+
+    /**
+     * Stops the recording for an app quit and waits (bounded) for the helper
+     * to report it finished, so the take lands in the vault before Obsidian
+     * exits. Never rejects; a timeout just leaves the helper finishing on its
+     * own (its session folder records the result for the next load).
+     */
+    private stopForShutdown(timeoutMs: number): Promise<void> {
+        return new Promise<void>((resolve) => {
+            const started = Date.now();
+            if (this.recorder.isRecording) this.recorder.stop();
+            const poll = (): void => {
+                if (!this.recorder.isRecording || Date.now() - started >= timeoutMs) {
+                    mcLog("recorder", "shutdown stop settled", {
+                        finished: !this.recorder.isRecording,
+                        waitedMs: Date.now() - started,
+                    });
+                    resolve();
+                    return;
+                }
+                window.setTimeout(poll, 100);
+            };
+            poll();
+        });
+    }
+
+    /**
+     * Stops every `recover` child (unload). The helper only deletes raw
+     * inputs after its mix-complete commit point, so a killed run stays
+     * recoverable; its kernel lock dies with it, so the next instance can run
+     * its own.
+     */
+    private abandonRecoveries(): void {
+        for (const run of this.recoverRuns.values()) run.kill();
+        this.recoverRuns.clear();
+    }
+
+    /** (Re)arms the interrupted-recording scan. */
+    private scheduleRecoveryScan(delayMs: number): void {
+        if (this.shuttingDown) return;
+        if (this.recoveryScanTimer !== null) window.clearTimeout(this.recoveryScanTimer);
+        this.recoveryScanTimer = window.setTimeout(() => {
+            this.recoveryScanTimer = null;
+            void this.scanInterruptedRecordings();
+        }, delayMs);
+    }
+
+    /**
+     * Adopts every take an earlier Obsidian session left in the durable work
+     * root: finished takes are linked to their note and transcribed as a fresh
+     * take; raw streams a dead helper never finalized are rebuilt first. A
+     * helper that is still finalizing (the plugin was reloaded/quit moments
+     * ago) is re-checked shortly, and escalated if it never finishes.
+     *
+     * Concurrency: one scan at a time per instance (a request during a scan
+     * re-runs it right after); sessions being handled are in `ownedSessions`
+     * (skipped); a reloaded instance can't race its predecessor because
+     * unload sets `shuttingDown` (every await point re-checks it) and kills
+     * its `recover` children, and `recover` itself holds a kernel lock per
+     * folder (a second run reports busy).
+     */
+    private async scanInterruptedRecordings(): Promise<void> {
+        if (this.shuttingDown || !Platform.isMacOS) return;
+        if (this.recoveryRunning) {
+            this.rescanRequested = true;
+            return;
+        }
+        const adapter = this.app.vault.adapter;
+        if (!(adapter instanceof FileSystemAdapter)) return;
+        const vaultBasePath = adapter.getBasePath();
+        this.recoveryRunning = true;
+        this.rescanRequested = false;
+        let again = false;
+        try {
+            for (const dir of this.sessions.list()) {
+                if (this.shuttingDown) return;
+                if (this.ownedSessions.has(dir) || dir === this.currentSessionDir) continue;
+                const snap = this.sessions.snapshot(dir);
+                const action = planSessionAction(snap, vaultBasePath, {
+                    retryTransient: !this.failedThisLoad.has(dir),
+                });
+                const manifest = snap.manifest;
+                if (action.kind !== "skip") {
+                    mcLog("recorder", "recovery scan", { dir, action: action.kind });
+                }
+                if (action.kind !== "wait") this.waitingSince.delete(dir);
+                switch (action.kind) {
+                    case "skip":
+                        break;
+                    case "notify-orphan":
+                        this.sessions.markNotified(dir);
+                        this.notifyKeptRecording(
+                            dir,
+                            action.reason === "vault-gone"
+                                ? t().notices.recoveryVaultGone(action.vault ?? "", dir)
+                                : t().notices.recoveryUnreadable(dir)
+                        );
+                        break;
+                    case "wait":
+                        again = true;
+                        if (manifest && action.signal) this.escalateOrphanHelper(dir, manifest);
+                        break;
+                    case "discard":
+                        this.sessions.remove(dir);
+                        break;
+                    case "keep-partial":
+                        // Transcript committed, failure marker not yet written
+                        // (interrupted in between): keep the unreadable audio.
+                        this.sessions.pruneExcept(dir, action.unreadable);
+                        this.failSession(dir, t().notices.recoveryPartial, { transient: false });
+                        break;
+                    case "fail":
+                        this.failSession(dir, action.message, { transient: action.transient });
+                        break;
+                    case "adopt": {
+                        if (!manifest) break;
+                        // Owned from here on, so a note rename while we work
+                        // updates this session's manifest too.
+                        this.ownedSessions.add(dir);
+                        const rel = vaultRelative(vaultBasePath, action.resultFile);
+                        const outcome = await this.adoptRecoveredTake(
+                            dir,
+                            this.sessions.readManifest(dir) ?? manifest,
+                            rel ?? action.resultFile,
+                            rel !== null,
+                            action.unreadable
+                        );
+                        if (outcome === "deferred") again = true;
+                        break;
+                    }
+                    case "recover":
+                    case "move-mix": {
+                        if (!manifest) break;
+                        this.ownedSessions.add(dir);
+                        const res = await this.rebuildInterruptedTake(dir, manifest, action);
+                        if (this.shuttingDown) return;
+                        if (res.kind === "ok") {
+                            // Re-read: the note may have been renamed meanwhile.
+                            const current = this.sessions.readManifest(dir) ?? manifest;
+                            const outcome = await this.adoptRecoveredTake(dir, current, res.path, true, res.unreadable);
+                            if (outcome === "deferred") again = true;
+                        } else if (res.kind === "busy") {
+                            this.ownedSessions.delete(dir);
+                            again = true;
+                        } else {
+                            this.failSession(dir, res.message, {
+                                transient: res.transient,
+                                keptAt: res.keptAt,
+                            });
+                        }
+                        break;
+                    }
+                }
+            }
+        } catch (e) {
+            mcLog("recorder", "recovery scan failed", {
+                error: e instanceof Error ? e.message : String(e),
+            });
+        } finally {
+            this.recoveryRunning = false;
+        }
+        if (this.rescanRequested) {
+            this.scheduleRecoveryScan(500);
+        } else if (again && this.recoveryScanAttempts < 60) {
+            this.recoveryScanAttempts++;
+            this.scheduleRecoveryScan(10_000);
+        } else if (again) {
+            // ~10 minutes of waiting (helper never finished, index never
+            // completed): stop polling, keep everything, and say so.
+            this.recoveryScanAttempts = 0;
+            new Notice(t().notices.recoveryStillPending, 0);
+        } else {
+            this.recoveryScanAttempts = 0;
+        }
+    }
+
+    /**
+     * "Retry interrupted recordings": forgets transient failures (and this
+     * load's retry suppression) for this vault's kept sessions, then scans
+     * now. Permanently failed ones (nothing mixable, partial recoveries) stay
+     * kept; the notice says how many and where.
+     */
+    private retryInterruptedRecordings(): void {
+        const adapter = this.app.vault.adapter;
+        if (!(adapter instanceof FileSystemAdapter)) return;
+        const base = path.resolve(adapter.getBasePath());
+        let retrying = 0;
+        let kept = 0;
+        for (const dir of this.sessions.list()) {
+            const m = this.sessions.readManifest(dir);
+            if (!m || path.resolve(m.vaultBasePath) !== base) continue;
+            const failure = this.sessions.readFailure(dir);
+            if (!failure) {
+                retrying++;
+                continue;
+            }
+            if (failure.transient) {
+                this.sessions.clearFailure(dir);
+                retrying++;
+            } else {
+                kept++;
+            }
+        }
+        this.failedThisLoad.clear();
+        this.recoveryScanAttempts = 0;
+        new Notice(t().notices.recoveryRetry(retrying, kept, this.sessions.root), 10_000);
+        this.scheduleRecoveryScan(0);
+    }
+
+    /**
+     * A live helper whose session this instance doesn't own is an orphan from
+     * an earlier plugin instance that never stopped it (e.g. a window reload,
+     * where its parent process survives so it can't notice) — or one still
+     * finalizing after its parent died. Ask it to finish (SIGTERM finalizes
+     * like a stop); if it still hasn't after a generous window (a long AAC
+     * encode can take a while), SIGKILL it so the next scan rebuilds the take
+     * from its raw streams with `recover`. `planSessionAction` only reports
+     * "wait" for a pid verified to be this session's helper run (executable,
+     * `--work-dir`, start time), so a reused pid is never signalled.
+     */
+    private escalateOrphanHelper(dir: string, manifest: SessionManifest): void {
+        const pid = manifest.helperPid;
+        if (!pid) return;
+        const since = this.waitingSince.get(dir);
+        const now = Date.now();
+        try {
+            if (since === undefined) {
+                this.waitingSince.set(dir, now);
+                mcLog("recorder", "asking orphaned helper to finish", { dir, pid });
+                process.kill(pid, "SIGTERM");
+            } else if (now - since > ORPHAN_KILL_AFTER_MS) {
+                mcLog("recorder", "orphaned helper never finished: killing", { dir, pid });
+                process.kill(pid, "SIGKILL");
+            }
+        } catch {
+            /* gone already */
+        }
+    }
+
+    /**
+     * Keeps a session folder for the user or a later retry and tells them
+     * once, with the folder at hand. Permanent failures are then skipped
+     * silently; transient ones are retried on later loads (and by the
+     * "Retry interrupted recordings" command) without notifying again.
+     */
+    private failSession(
+        dir: string,
+        message: string,
+        opts: { transient: boolean; keptAt?: string }
+    ): void {
+        const previous = this.sessions.readFailure(dir);
+        const notify = !previous?.notified;
+        this.sessions.markFailed(dir, { message, transient: opts.transient, notified: true });
+        this.failedThisLoad.add(dir);
+        this.ownedSessions.delete(dir);
+        mcLog("recorder", "interrupted recording kept", { dir, message, transient: opts.transient });
+        if (!notify) return;
+        const where = opts.keptAt ?? dir;
+        this.notifyKeptRecording(
+            dir,
+            opts.transient
+                ? t().notices.recoveryDeferred(message, where)
+                : t().notices.recoveryFailed(message, where),
+            where
+        );
+    }
+
+    /** One sticky notice for a kept session folder: Show in Finder / Discard. */
+    private notifyKeptRecording(dir: string, message: string, where = dir): void {
+        multiActionNotice(message, [
+            {
+                label: t().notices.recoveryShowFolder,
+                onClick: () => showInFinder(where),
+            },
+            {
+                label: t().notices.recoveryDiscard,
+                onClick: () => this.sessions.remove(dir),
+            },
+        ]);
+    }
+
+    /**
+     * Turns a dead helper's leftovers into a finished take at a free vault
+     * path next to where the recording was headed.
+     */
+    private async rebuildInterruptedTake(
+        dir: string,
+        manifest: SessionManifest,
+        action: { kind: "recover" } | { kind: "move-mix"; mixFile: string; unreadable: string[] }
+    ): Promise<
+        | { kind: "ok"; path: string; unreadable: string[] }
+        | { kind: "busy" }
+        | { kind: "failed"; message: string; transient: boolean; keptAt?: string }
+    > {
+        const adapter = this.app.vault.adapter;
+        if (!(adapter instanceof FileSystemAdapter)) {
+            return { kind: "failed", message: "vault is not on the local filesystem", transient: true };
+        }
+        const rec = manifest.recordingPath;
+        const slash = rec.lastIndexOf("/");
+        const folder = slash >= 0 ? rec.slice(0, slash) : "";
+        const base = rec.slice(slash + 1).replace(/\.(wav|m4a)$/i, "");
+        try {
+            if (folder && !(await adapter.exists(folder))) await adapter.mkdir(folder);
+            const target = await this.uniqueRecordingPath(
+                adapter,
+                folder,
+                base,
+                manifest.format,
+                this.sessions.reservedStems(manifest.vaultBasePath, dir)
+            );
+            const absTarget = path.join(manifest.vaultBasePath, target);
+            // Reserve the target before anything is written there: a recording
+            // started meanwhile (or another scan) sees it as taken, and if we
+            // are interrupted after the file lands, the session still points
+            // at it.
+            this.sessions.updateManifest(dir, (m) => ({ ...m, recordingPath: target }));
+            if (action.kind === "move-mix") {
+                try {
+                    moveFileDurably(action.mixFile, absTarget);
+                    // Record where the take went right away, so a quit during
+                    // the sidecar moves or the transcription resumes from it
+                    // instead of finding an empty folder.
+                    this.sessions.writeResult(dir, {
+                        status: "stopped",
+                        file: absTarget,
+                        reason: "moved",
+                        unreadable: action.unreadable,
+                    });
+                } catch (e) {
+                    // Nothing moved: the mix is still in the session folder.
+                    return {
+                        kind: "failed",
+                        message: e instanceof Error ? e.message : String(e),
+                        transient: true,
+                        keptAt: action.mixFile,
+                    };
+                }
+                const from = sidecarPathsFor(action.mixFile);
+                const to = sidecarPathsFor(absTarget);
+                for (const [a, b] of [
+                    [from.me, to.me],
+                    [from.them, to.them],
+                    [from.speech, to.speech],
+                ] as const) {
+                    try {
+                        if (fs.existsSync(a)) moveFileDurably(a, b);
+                    } catch {
+                        /* sidecars are optional: the take falls back to the mix */
+                    }
+                }
+                return { kind: "ok", path: target, unreadable: action.unreadable };
+            }
+            let binaryPath: string;
+            try {
+                binaryPath = await this.ensureHelperRuntime();
+            } catch (e) {
+                // Offline / provisioning trouble: try again on a later load.
+                return {
+                    kind: "failed",
+                    message: e instanceof Error ? e.message : String(e),
+                    transient: true,
+                };
+            }
+            // Unloaded while provisioning: abandonRecoveries() already ran, so
+            // spawning now would orphan a child racing a successor's scan.
+            if (this.shuttingDown) return { kind: "busy" };
+            this.sessions.repairStreams(dir);
+            const run = runRecover(binaryPath, {
+                workDir: dir,
+                output: absTarget,
+                format: manifest.format,
+                split: manifest.split,
+            });
+            this.recoverRuns.set(dir, run);
+            const status = await run.done;
+            this.recoverRuns.delete(dir);
+            if (status.status === "stopped") {
+                return { kind: "ok", path: target, unreadable: status.unreadable ?? [] };
+            }
+            // busy: another recover holds the folder. mix-complete: the mix
+            // finished after all; the next scan moves it instead.
+            if (status.code === "busy" || status.code === "mix-complete") return { kind: "busy" };
+            mcLog("recorder", "recover failed", { dir, message: status.message });
+            // The helper keeps raw streams on a mix failure, and a finished
+            // mix it couldn't move stays in the folder: either way, the audio
+            // is in the session folder.
+            return {
+                kind: "failed",
+                message: status.message ?? t().notices.unknownError,
+                transient: isTransientRecoverFailure(status),
+            };
+        } catch (e) {
+            mcLog("recorder", "rebuild interrupted take failed", {
+                dir,
+                error: e instanceof Error ? e.message : String(e),
+            });
+            return {
+                kind: "failed",
+                message: e instanceof Error ? e.message : String(e),
+                transient: true,
+            };
+        }
+    }
+
+    /**
+     * The note a recovered take belongs to. The manifest path is trusted only
+     * when it is still the same meeting: its `event_id` matches (meeting
+     * notes), or — for a note without an event — it existed before the
+     * recording started (a different note created later at the old path is
+     * not it). Otherwise the meeting is looked up by `event_id`, so a note
+     * renamed/moved while Obsidian was down is still found.
+     */
+    private resolveRecoveredNote(manifest: SessionManifest): TFile | null {
+        const byPath = manifest.notePath
+            ? this.app.vault.getAbstractFileByPath(manifest.notePath)
+            : null;
+        if (byPath instanceof TFile) {
+            const fm = this.app.metadataCache.getFileCache(byPath)?.frontmatter as
+                | Record<string, unknown>
+                | undefined;
+            const eventId = typeof fm?.event_id === "string" ? fm.event_id : null;
+            if (manifest.eventId) {
+                if (eventId === manifest.eventId) return byPath;
+            } else if (!eventId && byPath.stat.ctime <= manifest.startedAt + 60_000) {
+                return byPath;
+            }
+        }
+        return manifest.eventId ? findNoteByEventId(this.app, manifest.eventId) : null;
+    }
+
+    /**
+     * Links a recovered/finished take to its note and queues it as a fresh
+     * take (append + re-enrich), then settles its session folder. A take
+     * whose note can't be identified is kept where it is and reported.
+     * A partial recovery (an unreadable raw stream) keeps that stream for the
+     * user instead of removing the folder.
+     */
+    private async adoptRecoveredTake(
+        dir: string,
+        manifest: SessionManifest,
+        recordingPath: string,
+        inVault: boolean,
+        unreadable: string[]
+    ): Promise<"adopted" | "deferred" | "kept"> {
+        const finish = (outcome: TranscribeOutcome | "linked"): void => {
+            if (unreadable.length && !(outcome === "cancelled" && this.shuttingDown)) {
+                this.sessions.pruneExcept(dir, unreadable);
+                this.failSession(dir, t().notices.recoveryPartial, { transient: false });
+                return;
+            }
+            this.settleSession(dir, outcome);
+        };
+        const note = inVault ? this.resolveRecoveredNote(manifest) : null;
+        if (!note && inVault && !this.metadataIndexComplete()) {
+            // The note may exist with its frontmatter not indexed yet (scan
+            // soon after startup): retry later instead of giving up on it.
+            this.ownedSessions.delete(dir);
+            return "deferred";
+        }
+        this.ownedSessions.add(dir);
+        if (inVault) this.resumeSidecarMoves(dir, manifest, recordingPath);
+        if (!note) {
+            // Never drop the folder just because the note can't be found
+            // (renamed outside Obsidian, deleted, another vault): keep it,
+            // say where the take is, and retry on later loads.
+            this.failSession(dir, t().notices.recoveredNoNote(recordingPath), {
+                transient: true,
+                keptAt: inVault ? path.join(manifest.vaultBasePath, recordingPath) : recordingPath,
+            });
+            return "kept";
+        }
+        try {
+            await linkRecording(this.app, note, recordingPath);
+        } catch (e) {
+            new Notice(
+                t().notices.recordingError(e instanceof Error ? e.message : String(e))
+            );
+        }
+        if (this.shuttingDown) {
+            // Unloaded mid-adoption: queue nothing more; the next instance
+            // resumes from the session folder (linking is idempotent).
+            this.ownedSessions.delete(dir);
+            return "adopted";
+        }
+        this.agendaEvents.emit("changed", undefined);
+        new Notice(t().notices.recoveredRecording(note.basename), 10_000);
+        if (!this.settings.autoTranscribe) {
+            finish("linked");
+            return "adopted";
+        }
+        const ac = new AbortController();
+        this.cancelPendingAutoTranscribe(recordingPath);
+        this.pendingAutoTranscribe.set(recordingPath, ac);
+        this.takeSessions.set(recordingPath, dir);
+        void this.resolveIndexedRecording(recordingPath, ac.signal)
+            .then((audio): Promise<TranscribeOutcome | "not-indexed"> | TranscribeOutcome | "not-indexed" => {
+                this.pendingAutoTranscribe.delete(recordingPath);
+                // Superseded by a manual transcribe/rebuild: settle on *that*
+                // run's outcome, not now.
+                if (ac.signal.aborted) return this.followSupersedingRun();
+                if (!audio) return "not-indexed";
+                return this.launchTranscriber(audio, "auto", {
+                    fresh: true,
+                    note,
+                    insertInto: note,
+                    // A recovered take is never auto-discarded as silence:
+                    // it is all that's left of an interrupted meeting.
+                    keepIfSilent: true,
+                });
+            })
+            .catch((e): TranscribeOutcome => {
+                this.pendingAutoTranscribe.delete(recordingPath);
+                mcLog("recorder", "recovered take transcribe failed", {
+                    error: e instanceof Error ? e.message : String(e),
+                });
+                return "done";
+            })
+            .then((outcome) => {
+                if (outcome === "not-indexed") {
+                    // Linked, but Obsidian never indexed the file: keep the
+                    // session so a later load (or the retry command)
+                    // transcribes it, and say so instead of going quiet.
+                    this.failSession(dir, t().notices.autoTranscribeNotIndexed, {
+                        transient: true,
+                        keptAt: path.join(manifest.vaultBasePath, recordingPath),
+                    });
+                    return;
+                }
+                finish(outcome);
+            });
+        return "adopted";
+    }
+
+    /**
+     * Finishes sidecar moves an interrupted stop/recover/move-mix left behind:
+     * any `.me`/`.them`/`.speech.json` still next to a mix in the session
+     * folder is moved beside the take (unless one is already there), so the
+     * folder's later cleanup can't delete speaker-separated audio.
+     */
+    private resumeSidecarMoves(dir: string, manifest: SessionManifest, recordingPath: string): void {
+        const to = sidecarPathsFor(path.join(manifest.vaultBasePath, recordingPath));
+        // A recovery's sidecars first: they are complete by construction,
+        // while the original attempt's may be partial (died mid-encode).
+        for (const stem of ["recovered", "recording"]) {
+            const from = sidecarPathsFor(path.join(dir, `${stem}.${manifest.format}`));
+            for (const [a, b] of [
+                [from.me, to.me],
+                [from.them, to.them],
+                [from.speech, to.speech],
+            ] as const) {
+                try {
+                    if (fs.existsSync(a) && !fs.existsSync(b)) moveFileDurably(a, b);
+                } catch (e) {
+                    mcLog("recorder", "could not resume sidecar move", {
+                        from: a,
+                        error: e instanceof Error ? e.message : String(e),
+                    });
+                }
+            }
+        }
+    }
+
+    /**
+     * A take's pending auto-transcribe wait was aborted: by a manual
+     * transcribe or multi-take rebuild that now owns the work (its task id
+     * isn't necessarily the recording's), or by unload. Follow the queue
+     * until that work has drained, so the take's session settles on its real
+     * outcome — and is kept for the next load if shutdown cuts it off.
+     */
+    private async followSupersedingRun(): Promise<TranscribeOutcome> {
+        for (;;) {
+            if (this.shuttingDown) return "cancelled";
+            const q = this.taskQueue.snapshot();
+            if (!q.running && q.waiting.length === 0) return "done";
+            await new Promise((r) => window.setTimeout(r, 1000));
+        }
+    }
+
+    /**
+     * Whether every markdown file has a metadata-cache entry: until then a
+     * frontmatter lookup (event_id) can miss a note that does exist.
+     */
+    private metadataIndexComplete(): boolean {
+        if (!this.app.workspace.layoutReady) return false;
+        const files = this.app.vault.getMarkdownFiles();
+        // An empty file list this early means "not loaded yet", not "no notes".
+        if (files.length === 0) return false;
+        const cache = this.app.metadataCache;
+        return files.every((f) => cache.getFileCache(f) !== null);
+    }
+
     private resetRecordingUi() {
         this.clearDurationTimer();
         this.updateRibbonIcon(false);
         this.currentRecordingPath = null;
+        // A recording that ended without a linked file (helper error, or an
+        // exit with no terminal payload) may still have raw audio in its
+        // session folder: release it so the recovery scan can rebuild it once
+        // the helper has exited.
+        if (this.currentSessionDir) {
+            this.ownedSessions.delete(this.currentSessionDir);
+            this.currentSessionDir = null;
+            this.scheduleRecoveryScan(3_000);
+        }
         this.hideStatusBar();
         this.currentMeetingNotePath = null;
         this.currentMeetingNote = null;
@@ -7517,7 +8341,8 @@ export default class SystemRecordingPlugin extends Plugin {
      */
     private async handleTranscriptionCompleted(
         payload: unknown,
-        append = false
+        append = false,
+        insertInto?: TFile
     ): Promise<{ note: TFile | null; transcript: string | null }> {
         let enrichTarget: TFile | null = null;
         let transcriptText: string | null = null;
@@ -7534,7 +8359,7 @@ export default class SystemRecordingPlugin extends Plugin {
             const transcript = raw && raw.trim().length > 0 ? raw : null;
             if (audio instanceof TFile && transcript) {
                 transcriptText = transcript;
-                const note = findMeetingNoteForAudio(this.app, audio);
+                const note = insertInto ?? findMeetingNoteForAudio(this.app, audio);
                 console.warn(
                     `[Meeting Copilot][transcribe] note match for "${audio.name}": ${
                         note ? note.path : "none"
@@ -8367,6 +9192,8 @@ export default class SystemRecordingPlugin extends Plugin {
         // note's current path in that case would point at a path the file was
         // never written to, breaking auto-transcribe.
         const recordingPath = this.currentRecordingPath;
+        const sessionDir = this.currentSessionDir;
+        this.currentSessionDir = null;
         this.currentMeetingNotePath = null;
         this.currentMeetingNote = null;
         this.currentRecordingEventId = null;
@@ -8403,6 +9230,12 @@ export default class SystemRecordingPlugin extends Plugin {
                 } finally {
                     this.agendaEvents.emit("changed", undefined);
                 }
+                if (this.shuttingDown) {
+                    // Unloaded while linking: leave the take (session folder
+                    // intact) for the next instance instead of queuing work
+                    // on a dying one.
+                    return;
+                }
                 // Close the loop: hand the fresh recording to the transcriber.
                 if (this.settings.autoTranscribe) {
                     // The helper writes the recording from a separate process, so
@@ -8417,12 +9250,16 @@ export default class SystemRecordingPlugin extends Plugin {
                     // unique names, but keeps the map single-writer per path).
                     this.cancelPendingAutoTranscribe(link);
                     this.pendingAutoTranscribe.set(link, ac);
+                    if (sessionDir) this.takeSessions.set(link, sessionDir);
                     void this.resolveIndexedRecording(link, ac.signal)
-                        .then((audio) => {
+                        .then((audio): Promise<TranscribeOutcome> | TranscribeOutcome => {
                             this.pendingAutoTranscribe.delete(link);
                             // Superseded by a manual transcribe — do nothing (and
                             // don't cry "not indexed": that take is handled).
-                            if (ac.signal.aborted) return;
+                            // Aborted by unload: resume on next load.
+                            if (ac.signal.aborted) {
+                                return this.followSupersedingRun();
+                            }
                             if (!audio) {
                                 console.warn(
                                     "[Meeting Copilot] auto-transcribe: recording not found in vault",
@@ -8432,25 +9269,33 @@ export default class SystemRecordingPlugin extends Plugin {
                                     t().notices.autoTranscribeNotIndexed,
                                     10000
                                 );
-                                return;
+                                return "skipped";
                             }
                             return this.launchTranscriber(audio, "auto", {
                                 fresh: true,
                                 note: file,
                             });
                         })
-                        .catch((e) => {
+                        .catch((e): TranscribeOutcome => {
                             this.pendingAutoTranscribe.delete(link);
                             console.warn(
                                 "[Meeting Copilot] auto-transcribe failed",
                                 e
                             );
                             if (!this.recorder.isRecording) this.hideStatusBar();
-                        });
+                            return "done";
+                        })
+                        // The take is handed off once its fresh transcription
+                        // settled; until then the session folder lets a quit
+                        // or crash mid-transcription resume it on next load.
+                        .then((outcome) => this.settleSession(sessionDir, outcome));
+                } else {
+                    this.settleSession(sessionDir, "linked");
                 }
                 return;
             }
         }
+        this.settleSession(sessionDir, "linked");
         this.insertRecordingLink(fileName);
         } finally {
             // Release any back-to-back waiter now that the prior recording has
@@ -8571,8 +9416,12 @@ export default class SystemRecordingPlugin extends Plugin {
         adapter: import("obsidian").DataAdapter,
         folder: string,
         basename: string,
-        ext: RecordingFormat
+        ext: RecordingFormat,
+        reserved: Set<string> = new Set()
     ): Promise<string> {
+        // `reserved`: stems live/unfinished recording sessions will write to
+        // (their output only appears in the vault at stop), so a new
+        // recording or recovery can't pick the same path and be overwritten.
         // normalizePath drops the leading slash when folder is "" (vault root).
         // A stem is taken if its primary file OR any of its convention-based
         // sidecars already exist, in either format: on stop the split sidecars
@@ -8580,6 +9429,7 @@ export default class SystemRecordingPlugin extends Plugin {
         // convention, so a pre-existing file at one of those paths (e.g. an
         // orphaned sidecar) would otherwise be silently overwritten.
         const stemTaken = async (stem: string): Promise<boolean> => {
+            if (reserved.has(normalizePath(stem))) return true;
             for (const fmt of RECORDING_FORMATS) {
                 if (await adapter.exists(normalizePath(`${stem}.${fmt}`))) {
                     return true;
@@ -8610,4 +9460,36 @@ export default class SystemRecordingPlugin extends Plugin {
     }
 
     // MARK: - Helpers
+}
+
+/**
+ * How a launchTranscriber call ended: "done" = the run reached a terminal
+ * outcome (transcript written, silence discarded, or a surfaced failure);
+ * "cancelled" = the queue task was cancelled (user, or plugin unload);
+ * "skipped" = it never ran (no endpoint configured / already queued).
+ */
+type TranscribeOutcome = "done" | "cancelled" | "skipped";
+
+/**
+ * How long an orphaned helper gets to finish after SIGTERM before it is
+ * killed and its take rebuilt from the raw streams instead. Generous: a
+ * multi-hour AAC encode legitimately takes a while.
+ */
+const ORPHAN_KILL_AFTER_MS = 5 * 60_000;
+
+/** Reveals a file or folder in Finder (desktop only; no-op elsewhere). */
+function showInFinder(p: string): void {
+    try {
+        const electron = (window as unknown as {
+            require?: (m: string) => { shell?: { showItemInFolder(p: string): void } };
+        }).require?.("electron");
+        electron?.shell?.showItemInFolder(p);
+    } catch {
+        /* not available */
+    }
+}
+
+/** Epoch ms the machine booted (for telling this boot's pids from a previous one's). */
+function currentBootEpochMs(): number {
+    return Date.now() - os.uptime() * 1000;
 }

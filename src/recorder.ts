@@ -21,6 +21,10 @@ export interface RecorderStatus {
      * silence-based auto-stop (see `recordings/silenceAutoStop.ts`).
      */
     silentSeconds?: number;
+    /** `recover` only: "busy" when another recovery holds the folder. */
+    code?: string;
+    /** `recover` only: raw streams that couldn't be read (partial recovery). */
+    unreadable?: string[];
 }
 
 export interface RecorderStartOptions {
@@ -33,6 +37,12 @@ export interface RecorderStartOptions {
      * back to the default (the helper emits a non-fatal "warning" status).
      */
     inputDeviceUid?: string;
+    /**
+     * Durable session folder for the in-progress audio (`--work-dir`). Keeps
+     * the raw streams out of the OS temp folder, which macOS wipes at boot,
+     * and lets a later plugin load adopt or rebuild an interrupted take.
+     */
+    workDir?: string;
 }
 
 /** An input (microphone) device the user can pick, from the helper's `list-devices`. */
@@ -227,17 +237,7 @@ export class Recorder {
         this.sessionId = path.basename(outputPath);
         this.stopSignaled = false;
 
-        const spawnArgs = [
-            "start", "--output", outputPath,
-            "--stop-file", stopFile,
-        ];
-        // Keep --split first: an older helper only understands the positional
-        // --split at args[6] and ignores the rest.
-        if (opts?.split) spawnArgs.push("--split");
-        if (opts?.format) spawnArgs.push("--format", opts.format);
-        if (opts?.inputDeviceUid) {
-            spawnArgs.push("--input-device", opts.inputDeviceUid);
-        }
+        const spawnArgs = buildStartArgs(outputPath, stopFile, opts);
 
         log("spawning helper", {
             session: this.sessionId,
@@ -330,6 +330,11 @@ export class Recorder {
         });
     }
 
+    /** The running helper's pid, for the durable session manifest. */
+    get pid(): number | null {
+        return this.process?.pid ?? null;
+    }
+
     stop(): void {
         if (this.stopSignaled) {
             log("stop ignored: already signaled", { session: this.sessionId });
@@ -367,4 +372,108 @@ export class Recorder {
             log("stop ignored: not recording", { session: this.sessionId });
         }
     }
+}
+
+/**
+ * The helper's `start` argv. Exported for testing. Keep `--split` first: an
+ * older helper only understands the positional --split at args[6]. Newer
+ * flags go last; note the helper rejects unknown flags, so a plugin that
+ * passes `--work-dir` needs a helper from the same release (provisioning pins
+ * one per release).
+ */
+export function buildStartArgs(
+    outputPath: string,
+    stopFile: string,
+    opts?: RecorderStartOptions
+): string[] {
+    const args = ["start", "--output", outputPath, "--stop-file", stopFile];
+    if (opts?.split) args.push("--split");
+    if (opts?.format) args.push("--format", opts.format);
+    if (opts?.inputDeviceUid) args.push("--input-device", opts.inputDeviceUid);
+    if (opts?.workDir) args.push("--work-dir", opts.workDir);
+    return args;
+}
+
+/** A running `recover`: its terminal status, its pid, and a way to stop it. */
+export interface RecoverRun {
+    done: Promise<RecorderStatus>;
+    pid: number | null;
+    kill: () => void;
+}
+
+/**
+ * Runs `system-recorder recover` to rebuild an interrupted take from the raw
+ * stream temps in its durable work dir. `done` resolves to the helper's
+ * terminal status (`stopped` with the file, or `error` with a message) and
+ * never rejects. `kill` stops it (plugin unload): the helper only deletes raw
+ * temps after a successful mix, so a killed run leaves them recoverable.
+ */
+export function runRecover(
+    binaryPath: string,
+    opts: { workDir: string; output: string; format: RecordingFormat; split: boolean },
+    timeoutMs = 30 * 60_000
+): RecoverRun {
+    let resolveDone: (s: RecorderStatus) => void = () => {};
+    const done = new Promise<RecorderStatus>((r) => (resolveDone = r));
+    let settled = false;
+    const settle = (s: RecorderStatus): void => {
+        if (settled) return;
+        settled = true;
+        resolveDone(s);
+    };
+    const args = [
+        "recover",
+        "--work-dir", opts.workDir,
+        "--output", opts.output,
+        "--format", opts.format,
+    ];
+    if (opts.split) args.push("--split");
+    log("spawning recover", { args: args.join(" ") });
+    let proc: ChildProcess;
+    try {
+        proc = spawn(binaryPath, args, { stdio: ["ignore", "pipe", "pipe"] });
+    } catch (e) {
+        settle({ status: "error", message: String(e) });
+        return { done, pid: null, kill: () => {} };
+    }
+    const timer = window.setTimeout(() => {
+        proc.kill("SIGKILL");
+        settle({ status: "error", message: "Recovering the recording timed out" });
+    }, timeoutMs);
+    let buffer = "";
+    let last: RecorderStatus | null = null;
+    proc.stdout?.on("data", (d: string | Uint8Array) => {
+        const parsed = parseStatusLines(d.toString(), buffer);
+        buffer = parsed.buffer;
+        for (const st of parsed.statuses) last = st;
+    });
+    proc.on("error", (err: Error) => {
+        window.clearTimeout(timer);
+        settle({ status: "error", message: err.message });
+    });
+    proc.on("close", (code: number | null) => {
+        window.clearTimeout(timer);
+        const tail = parseStatusLines("\n", buffer).statuses.pop();
+        const status = tail ?? last;
+        log("recover exited", { code, status: status?.status });
+        settle(
+            status ?? {
+                status: "error",
+                message: `Recover exited with code ${code ?? "null"}`,
+            }
+        );
+    });
+    return {
+        done,
+        pid: proc.pid ?? null,
+        kill: () => {
+            window.clearTimeout(timer);
+            try {
+                proc.kill("SIGTERM");
+            } catch {
+                /* already gone */
+            }
+            settle({ status: "error", message: "Recovery stopped (plugin unloading)" });
+        },
+    };
 }

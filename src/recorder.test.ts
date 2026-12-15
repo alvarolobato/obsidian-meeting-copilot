@@ -94,3 +94,27 @@ describe("Recorder.stop idempotency (#130)", () => {
 		expect(recorder.hasStopBeenSignaled).toBe(true);
 	});
 });
+
+describe("buildStartArgs", () => {
+	it("keeps the legacy positional prefix and --split first", async () => {
+		const { buildStartArgs } = await import("./recorder");
+		expect(
+			buildStartArgs("/v/a.m4a", "/tmp/stop", {
+				split: true,
+				format: "m4a",
+				inputDeviceUid: "mic-1",
+				workDir: "/w/s1",
+			})
+		).toEqual([
+			"start", "--output", "/v/a.m4a", "--stop-file", "/tmp/stop",
+			"--split", "--format", "m4a", "--input-device", "mic-1", "--work-dir", "/w/s1",
+		]);
+	});
+
+	it("omits --work-dir when there is no session folder", async () => {
+		const { buildStartArgs } = await import("./recorder");
+		expect(buildStartArgs("/v/a.wav", "/tmp/stop")).toEqual([
+			"start", "--output", "/v/a.wav", "--stop-file", "/tmp/stop",
+		]);
+	});
+});

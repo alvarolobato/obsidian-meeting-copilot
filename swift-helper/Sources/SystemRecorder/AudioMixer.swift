@@ -197,19 +197,33 @@ final class AudioMixer: @unchecked Sendable {
         )
     }
 
-    init(outputURL: URL, format: RecordingFormat, split: Bool = false) throws {
+    /// File names of the raw per-stream PCM temps inside a durable `--work-dir`
+    /// session folder. `recover` reopens exactly these, so start and recover
+    /// share one definition. (Without a work dir the legacy pid-suffixed names
+    /// in the OS temp folder are used — that folder is wiped at boot.)
+    static let workDirSystemStreamName = "system.wav"
+    static let workDirMicStreamName = "mic.wav"
+
+    /// - Parameter workDir: durable session folder for the raw stream temps
+    ///   (see `--work-dir` in main.swift). Nil keeps the legacy OS-temp layout.
+    init(outputURL: URL, format: RecordingFormat, split: Bool = false, workDir: URL? = nil) throws {
         self.outputURL = outputURL
         self.format = format
         self.split = split
 
-        let tempDir = NSTemporaryDirectory()
-        let pid = ProcessInfo.processInfo.processIdentifier
-        systemStream = Stream(
-            tempURL: URL(fileURLWithPath: tempDir).appendingPathComponent("sysrec-system-\(pid).wav")
-        )
-        micStream = Stream(
-            tempURL: URL(fileURLWithPath: tempDir).appendingPathComponent("sysrec-mic-\(pid).wav")
-        )
+        if let workDir {
+            systemStream = Stream(tempURL: workDir.appendingPathComponent(AudioMixer.workDirSystemStreamName))
+            micStream = Stream(tempURL: workDir.appendingPathComponent(AudioMixer.workDirMicStreamName))
+        } else {
+            let tempDir = NSTemporaryDirectory()
+            let pid = ProcessInfo.processInfo.processIdentifier
+            systemStream = Stream(
+                tempURL: URL(fileURLWithPath: tempDir).appendingPathComponent("sysrec-system-\(pid).wav")
+            )
+            micStream = Stream(
+                tempURL: URL(fileURLWithPath: tempDir).appendingPathComponent("sysrec-mic-\(pid).wav")
+            )
+        }
 
         let sidecars = AudioMixer.sidecarURLs(forBase: outputURL)
         meSidecarURL = sidecars.me
@@ -217,6 +231,52 @@ final class AudioMixer: @unchecked Sendable {
         speechSidecarURL = sidecars.speech
 
         for url in [outputURL, systemStream.tempURL, micStream.tempURL, meSidecarURL, themSidecarURL, speechSidecarURL] {
+            if FileManager.default.fileExists(atPath: url.path) {
+                try FileManager.default.removeItem(at: url)
+            }
+        }
+    }
+
+    /// Recovery mode (`system-recorder recover`): adopt raw stream temps left
+    /// behind by a helper that died before finalize (Obsidian force-quit, crash,
+    /// power loss). The streams are treated as already closed, so `finalize()`
+    /// goes straight to mixing + sidecars exactly as a normal stop would. The
+    /// caller (the plugin) repairs WAV headers a killed writer never finalized
+    /// before invoking this, so the frame counts read here are real. A missing
+    /// or unreadable stream contributes nothing (one-sided recovery beats none).
+    /// Recovery only: raw streams that exist with content but couldn't be
+    /// read. Never deleted by `finalize()` (only consumed temps are), and
+    /// reported so the plugin can keep them for the user.
+    private(set) var unreadableStreamPaths: [String] = []
+
+    init(recoveringSystem systemURL: URL, mic micURL: URL, outputURL: URL, format: RecordingFormat, split: Bool) throws {
+        self.outputURL = outputURL
+        self.format = format
+        self.split = split
+        systemStream = Stream(tempURL: systemURL)
+        micStream = Stream(tempURL: micURL)
+        let sidecars = AudioMixer.sidecarURLs(forBase: outputURL)
+        meSidecarURL = sidecars.me
+        themSidecarURL = sidecars.them
+        speechSidecarURL = sidecars.speech
+        for stream in [systemStream, micStream] {
+            stream.closed = true
+            guard FileManager.default.fileExists(atPath: stream.tempURL.path) else { continue }
+            let size = (try? FileManager.default.attributesOfItem(atPath: stream.tempURL.path)[.size] as? NSNumber)?.int64Value ?? 0
+            let reader = try? AVAudioFile(forReading: stream.tempURL, commonFormat: .pcmFormatFloat32, interleaved: false)
+            let frames = reader?.length ?? 0
+            if frames > 0 {
+                stream.framesWritten = frames
+            } else if size > 8192 {
+                // Unopenable, or "opens" with zero frames despite holding far
+                // more than a header (e.g. an unrepaired size field): that is
+                // audio we failed to read, not silence — keep it, never mix
+                // around it as if the stream were empty and then delete it.
+                unreadableStreamPaths.append(stream.tempURL.path)
+            }
+            // else: header-only (the stream never delivered audio) — fine to drop.
+        }
+        for url in [outputURL, meSidecarURL, themSidecarURL, speechSidecarURL] {
             if FileManager.default.fileExists(atPath: url.path) {
                 try FileManager.default.removeItem(at: url)
             }
@@ -480,7 +540,12 @@ final class AudioMixer: @unchecked Sendable {
     /// the temp files into the final output in fixed-size chunks. Returns the
     /// recording duration in seconds. Throws instead of silently returning so
     /// main.swift can report a real error status (issue #10).
-    func finalize() throws -> Double {
+    /// - Parameter beforeDeletingInputs: runs once the mix and sidecars are
+    ///   fully written and before any raw input is deleted — the durable
+    ///   session's "mix complete" commit point (see `writeMixComplete`), so an
+    ///   interruption during input cleanup resumes from the finished mix
+    ///   instead of re-mixing partial inputs.
+    func finalize(beforeDeletingInputs: (() throws -> Void)? = nil) throws -> Double {
         closeStream(systemStream)
         closeStream(micStream)
 
@@ -504,9 +569,17 @@ final class AudioMixer: @unchecked Sendable {
             writeSplitSidecars()
         }
 
-        // Cleanup temp files
-        try? FileManager.default.removeItem(at: systemStream.tempURL)
-        try? FileManager.default.removeItem(at: micStream.tempURL)
+        // If the commit marker can't be persisted, keep every input: a raw
+        // input must never be deleted without the marker that says the mix
+        // replacing it is complete.
+        try beforeDeletingInputs?()
+
+        // Cleanup temp files — only the ones actually consumed: an unreadable
+        // stream in recovery mode is the user's audio, not ours to delete.
+        for stream in [systemStream, micStream]
+        where !unreadableStreamPaths.contains(stream.tempURL.path) {
+            try? FileManager.default.removeItem(at: stream.tempURL)
+        }
 
         return duration
     }

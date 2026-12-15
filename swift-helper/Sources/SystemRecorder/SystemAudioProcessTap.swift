@@ -245,7 +245,7 @@ final class SystemAudioProcessTap: @unchecked Sendable {
                 // surface it. stderr only — stdout is the plugin's NDJSON channel.
                 let msg = "system-recorder: keep-alive could not target built-in "
                     + "output (AudioUnitSetProperty status=\(status)); using default\n"
-                FileHandle.standardError.write(Data(msg.utf8))
+                writeStderrIgnoringErrors(msg)
             }
         }
         let format = engine.outputNode.inputFormat(forBus: 0)

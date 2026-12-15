@@ -155,10 +155,9 @@ Override the target with `VAULT_PLUGIN_DIR=/path/to/vault/.obsidian/plugins/meet
 After deploying: **reload the plugin** in Obsidian (toggle off/on, or restart).
 
 **Helper CLI skew warning:** plain `deploy:local` re-pins the vault's *existing*
-binary, so new plugin JS runs against an old helper. An old helper silently
-ignores flags it doesn't know (e.g. `--format`), which for compressed
-recordings means WAV bytes written to a `.m4a` path and `.me.wav` sidecars the
-plugin won't discover. If the plugin↔helper CLI contract changed since the
+binary, so new plugin JS runs against an old helper. The helper's `start`
+parser rejects flags it doesn't know (usage error, so recording fails to
+start, e.g. on `--work-dir`). If the plugin↔helper CLI contract changed since the
 vault's binary was built, deploy with `--swift`. Release users are unaffected
 (provisioning pins the binary per release).
 
@@ -339,6 +338,18 @@ current (e.g. `actions/checkout@v5`, `actions/setup-node@v5`).
   `main.ts`. Nothing ships to end users while the flag is off; changing it needs
   a plugin reload. User-facing steps live under *Debugging notifications* in
   [`docs/development.md`](./docs/development.md).
+- **Durable recording sessions (`src/recordings/inProgress*.ts`):** every
+  recording gets a session folder under
+  `~/Library/Application Support/Meeting Copilot/in-progress/` (passed to the
+  helper as `--work-dir`; holds `session.json`, the raw `system.wav`/`mic.wav`
+  streams and, once finished, `result.json`). Never the OS temp folder (macOS
+  wipes it at boot) and never the vault (sync/indexing of growing raw PCM).
+  The folder is removed once the take is linked and its fresh transcription
+  settled; one that outlives its plugin instance (quit, crash, reload, reboot)
+  is adopted by the load-time recovery scan, rebuilding raw streams with
+  `system-recorder recover` when the helper died before finalizing. The helper
+  also finalizes on its own on stop-file, SIGTERM/SIGHUP/SIGINT, or when its
+  parent process (Obsidian) goes away, and ignores SIGPIPE.
 - **Retention safety:** audio is pruned only when the owning note has the
   managed `transcript_saved` frontmatter flag (set by `insertTranscript`), never
   by sniffing the note body — a template placeholder must not cause data loss.

@@ -3,14 +3,132 @@ import AVFoundation
 
 // MARK: - Argument parsing
 
-let usage = "Usage: system-recorder start --output <path> --stop-file <path> [--split] [--format \(RecordingFormat.usageList)] [--input-device <uid>]\n       system-recorder list-devices\n       system-recorder transcribe --manifest <path>"
+let usage = "Usage: system-recorder start --output <path> --stop-file <path> [--split] [--format \(RecordingFormat.usageList)] [--input-device <uid>] [--work-dir <dir>]\n       system-recorder recover --work-dir <dir> --output <path> [--format \(RecordingFormat.usageList)] [--split]\n       system-recorder list-devices\n       system-recorder transcribe --manifest <path>"
+
+// A closed stdout (the plugin's Obsidian process quit or crashed) must never
+// kill the helper mid-meeting: the default SIGPIPE action terminates the
+// process on the next status line, leaving the meeting as raw temps that were
+// never mixed. Ignore it so writes just fail with EPIPE and the recording
+// carries on to a proper finalize (see parent-death handling below).
+signal(SIGPIPE, SIG_IGN)
 
 // MARK: - JSON output helper
 
 func emitJSON(_ dict: [String: Any]) {
     if let data = try? JSONSerialization.data(withJSONObject: dict),
        let str = String(data: data, encoding: .utf8) {
-        FileHandle.standardOutput.write(Data((str + "\n").utf8))
+        writeStdoutIgnoringErrors(str + "\n")
+    }
+}
+
+/// POSIX write to stdout that tolerates a vanished reader. FileHandle.write
+/// raises an Objective-C exception on EPIPE (crashing the helper the moment
+/// Obsidian quits); a status line nobody can read is simply dropped instead.
+func writeStdoutIgnoringErrors(_ text: String) {
+    writeIgnoringErrors(STDOUT_FILENO, text)
+}
+
+/// stderr counterpart: the plugin pipes stderr too, so after Obsidian exits a
+/// FileHandle.standardError write would raise on EPIPE just the same — and a
+/// diagnostic must never abort a parent-death finalize.
+func writeStderrIgnoringErrors(_ text: String) {
+    writeIgnoringErrors(STDERR_FILENO, text)
+}
+
+private func writeIgnoringErrors(_ fd: Int32, _ text: String) {
+    var bytes = Array(text.utf8)
+    var offset = 0
+    while offset < bytes.count {
+        let n = bytes.withUnsafeMutableBytes { raw in
+            write(fd, raw.baseAddress!.advanced(by: offset), raw.count - offset)
+        }
+        if n > 0 {
+            offset += n
+        } else if n < 0 && errno == EINTR {
+            continue
+        } else {
+            return
+        }
+    }
+}
+
+/// Name of the "mix complete" marker in a durable session work dir.
+let mixCompleteMarkerName = "mix-complete.json"
+
+/// fsync a file or folder by path (best effort for folders; throws for files).
+func fsyncPath(_ path: String, isDirectory: Bool = false) throws {
+    let fd = open(path, O_RDONLY)
+    guard fd >= 0 else {
+        if isDirectory { return }
+        throw MixerError.writeFailed("could not open \(path) to sync it")
+    }
+    defer { close(fd) }
+    if fsync(fd) != 0 && !isDirectory {
+        throw MixerError.writeFailed("could not sync \(path) to disk")
+    }
+}
+
+/// Commit point between mixing and deleting the raw inputs: names the
+/// finished mix (its sidecars follow by naming convention) and any raw
+/// streams that could not be read (partial recovery; kept for the user).
+/// First fsyncs the mix and its sidecars, then writes the marker atomically
+/// (fsynced temp file + rename(2) + folder fsync), so after a power loss the
+/// marker never exists without the audio it vouches for. Throws when any of
+/// it can't be persisted, so the caller keeps every input. A session carrying
+/// it is resumed by moving that mix, never by re-mixing (possibly
+/// half-deleted) inputs.
+func writeMixComplete(workDir: URL?, mix: URL, unreadable: [String] = []) throws {
+    guard let workDir else { return }
+    try fsyncPath(mix.path)
+    let sidecars = AudioMixer.sidecarURLs(forBase: mix)
+    for url in [sidecars.me, sidecars.them, sidecars.speech]
+    where FileManager.default.fileExists(atPath: url.path) {
+        try fsyncPath(url.path)
+    }
+    let data = try JSONSerialization.data(withJSONObject: [
+        "mix": mix.lastPathComponent, "unreadable": unreadable,
+    ])
+    let tmp = workDir.appendingPathComponent(mixCompleteMarkerName + ".tmp")
+    let dest = workDir.appendingPathComponent(mixCompleteMarkerName)
+    try data.write(to: tmp)
+    try fsyncPath(tmp.path)
+    guard rename(tmp.path, dest.path) == 0 else {
+        let err = String(cString: strerror(errno))
+        try? FileManager.default.removeItem(at: tmp)
+        throw MixerError.writeFailed("could not record the finished mix (\(err))")
+    }
+    try fsyncPath(workDir.path, isDirectory: true)
+}
+
+/// The mix a parseable `mix-complete.json` names (a bare file name inside
+/// the folder), or nil when the marker is absent, empty or corrupt — the
+/// same rule the plugin applies, so both sides agree on what "complete" is.
+func readMixComplete(workDir: URL) -> String? {
+    let url = workDir.appendingPathComponent(mixCompleteMarkerName)
+    guard let data = try? Data(contentsOf: url),
+          let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+          let mix = obj["mix"] as? String, !mix.isEmpty,
+          !mix.contains("/"), !mix.contains("..") else { return nil }
+    return mix
+}
+
+/// Atomically writes `result.json` into a durable session work dir once the
+/// recording reached its final path, so a plugin that was not around to read
+/// the "stopped" status line (quit/crash/reload) can adopt the take on its
+/// next load. Best effort: the recording itself is already safe.
+func writeSessionResult(workDir: URL?, _ dict: [String: Any]) {
+    guard let workDir,
+          let data = try? JSONSerialization.data(withJSONObject: dict) else { return }
+    let tmp = workDir.appendingPathComponent("result.json.tmp")
+    let dest = workDir.appendingPathComponent("result.json")
+    do {
+        try data.write(to: tmp)
+        if FileManager.default.fileExists(atPath: dest.path) {
+            try FileManager.default.removeItem(at: dest)
+        }
+        try FileManager.default.moveItem(at: tmp, to: dest)
+    } catch {
+        try? data.write(to: dest)
     }
 }
 
@@ -40,6 +158,16 @@ if args.count >= 2, args[1] == "transcribe" {
     runTranscribe(Array(args.dropFirst(2)))
 }
 
+// `recover`: rebuild a recording from the raw stream temps a dead helper left
+// in a durable work dir. Placed before the `start` guard; never returns.
+if args.count >= 2, args[1] == "recover" {
+    if #available(macOS 13.0, *) {
+        runRecover(Array(args.dropFirst(2)))
+    } else {
+        fail("macOS 13.3 or later is required")
+    }
+}
+
 guard args.count >= 6,
       args[1] == "start",
       args[2] == "--output",
@@ -58,6 +186,11 @@ var format = RecordingFormat.wav
 // default. Empty/nil = system default; a UID that no longer resolves falls
 // back to the default with a warning (see AudioCaptureManager).
 var inputDeviceUID: String?
+// Durable session folder for the in-progress audio (raw stream temps + the
+// unmoved mix). The OS temp folder is wiped at boot, which turned a reboot
+// mid-meeting into a lost meeting; the plugin passes a folder under
+// Application Support instead. Absent = legacy OS-temp layout.
+var workDirURL: URL?
 var argIndex = 6
 while argIndex < args.count {
     switch args[argIndex] {
@@ -76,6 +209,10 @@ while argIndex < args.count {
         let uid = args[argIndex + 1]
         inputDeviceUID = uid.isEmpty ? nil : uid
         argIndex += 2
+    case "--work-dir":
+        guard argIndex + 1 < args.count, !args[argIndex + 1].isEmpty else { fail(usage) }
+        workDirURL = URL(fileURLWithPath: args[argIndex + 1], isDirectory: true)
+        argIndex += 2
     default:
         fail(usage)
     }
@@ -83,7 +220,16 @@ while argIndex < args.count {
 
 // Record to a temp file, then move to final path when done. The extension
 // matters: AVAudioFile picks the container from it.
-let tempOutputURL = URL(fileURLWithPath: NSTemporaryDirectory())
+if let workDirURL {
+    do {
+        try FileManager.default.createDirectory(at: workDirURL, withIntermediateDirectories: true)
+    } catch {
+        fail("Failed to create the recording work folder: \(error.localizedDescription)")
+    }
+}
+let tempOutputURL = workDirURL.map {
+    $0.appendingPathComponent("recording.\(format.fileExtension)")
+} ?? URL(fileURLWithPath: NSTemporaryDirectory())
     .appendingPathComponent(
         "system-recorder-\(ProcessInfo.processInfo.processIdentifier).\(format.fileExtension)"
     )
@@ -128,7 +274,7 @@ if #available(macOS 13.0, *) {
     let mixer: AudioMixer
 
     do {
-        mixer = try AudioMixer(outputURL: tempOutputURL, format: format, split: split)
+        mixer = try AudioMixer(outputURL: tempOutputURL, format: format, split: split, workDir: workDirURL)
     } catch {
         fail("Failed to create audio writer: \(error.localizedDescription)")
     }
@@ -263,67 +409,114 @@ if #available(macOS 13.0, *) {
         }
     }
 
-    // Duration ticker + stop file check every 0.5 seconds
-    let startDate = Date()
+    // One finish path for every way a recording can end: the plugin's stop
+    // file (the normal stop), the plugin's process going away (Obsidian quit,
+    // crash, or a plugin reload that never wrote the stop file), and a polite
+    // termination signal (logout/reboot sends SIGTERM before SIGKILL). Each one
+    // finalizes into the vault exactly like a normal stop, so quitting Obsidian
+    // mid-meeting no longer abandons the audio as unmixed temps.
+    let finishLock = NSLock()
+    var finishing = false
     let ticker = DispatchSource.makeTimerSource(queue: .global())
+    func finish(reason: String) {
+        finishLock.lock()
+        if finishing {
+            finishLock.unlock()
+            return
+        }
+        finishing = true
+        finishLock.unlock()
+
+        ticker.cancel()
+        // Cancel the no-audio watchdog so it can't fire during finalize.
+        watchdog.cancel()
+        try? FileManager.default.removeItem(atPath: stopFilePath)
+        writeStderrIgnoringErrors("finishing recording: \(reason)\n")
+
+        Task {
+            await captureManager.stopCapture()
+
+            do {
+                let duration = try mixer.finalize(beforeDeletingInputs: {
+                    try writeMixComplete(workDir: workDirURL, mix: tempOutputURL)
+                })
+
+                // Move temp file to final destination
+                let finalURL = URL(fileURLWithPath: finalOutputPath)
+                try moveReplacing(from: tempOutputURL, to: finalURL)
+
+                let stopped: [String: Any] = ["status": "stopped", "duration": Int(duration), "file": finalOutputPath]
+
+                // When split, relocate the sidecars next to the final
+                // recording. Discovery downstream is by naming convention,
+                // so we don't report the paths back; a missing sidecar is
+                // skipped and never fails the recording.
+                if split {
+                    let finalSidecars = AudioMixer.sidecarURLs(forBase: finalURL)
+                    let moves: [(temp: URL, final: URL)] = [
+                        (mixer.meSidecarURL, finalSidecars.me),
+                        (mixer.themSidecarURL, finalSidecars.them),
+                        (mixer.speechSidecarURL, finalSidecars.speech),
+                    ]
+                    for move in moves {
+                        guard FileManager.default.fileExists(atPath: move.temp.path) else { continue }
+                        try? moveReplacing(from: move.temp, to: move.final)
+                    }
+                }
+
+                writeSessionResult(workDir: workDirURL, stopped.merging(["reason": reason]) { a, _ in a })
+                emitJSON(stopped)
+                exit(0)
+            } catch {
+                // Name every surviving copy of the audio: the finished mix
+                // (present when only the move into the vault failed, since
+                // finalize deletes the stream temps on its success path)
+                // and the per-stream PCM temps. A failed stop must not
+                // leave the only copy of the meeting unfindable.
+                var salvage = mixer.salvageablePaths
+                if FileManager.default.fileExists(atPath: tempOutputURL.path) {
+                    salvage.insert(tempOutputURL.path, at: 0)
+                }
+                var message = "Failed to finalize recording: \(error.localizedDescription)"
+                if !salvage.isEmpty {
+                    message += " — captured audio preserved at: \(salvage.joined(separator: ", "))"
+                }
+                emitJSON(["status": "error", "message": message])
+                exit(1)
+            }
+        }
+    }
+
+    // Termination signals finish the recording instead of killing it. The
+    // default handlers are disabled so the dispatch sources receive them.
+    var signalSources: [DispatchSourceSignal] = []
+    for sig in [SIGTERM, SIGHUP, SIGINT] {
+        signal(sig, SIG_IGN)
+        let source = DispatchSource.makeSignalSource(signal: sig, queue: .global())
+        source.setEventHandler { finish(reason: "signal \(sig)") }
+        source.resume()
+        signalSources.append(source)
+    }
+
+    // The plugin's process is our parent. When it goes away we are re-parented
+    // to launchd (pid 1) — the one signal that survives a hard Obsidian
+    // quit/crash where no stop file was ever written. A window reload or a
+    // plugin reload keeps the Obsidian process (our parent) alive, so this
+    // doesn't fire then: a reload goes through onunload's stop file, and a
+    // helper orphaned anyway is asked to finish by the next plugin
+    // instance's recovery scan (SIGTERM, verified by ps first).
+
+    // Duration ticker + stop file / parent check every 0.5 seconds
+    let startDate = Date()
     ticker.schedule(deadline: .now() + 0.5, repeating: 0.5)
     ticker.setEventHandler {
         // Check if stop file exists
         if FileManager.default.fileExists(atPath: stopFilePath) {
-            ticker.cancel()
-            // Cancel the no-audio watchdog so it can't fire during finalize.
-            watchdog.cancel()
-            try? FileManager.default.removeItem(atPath: stopFilePath)
-
-            Task {
-                await captureManager.stopCapture()
-
-                do {
-                    let duration = try mixer.finalize()
-
-                    // Move temp file to final destination
-                    let finalURL = URL(fileURLWithPath: finalOutputPath)
-                    try moveReplacing(from: tempOutputURL, to: finalURL)
-
-                    let stopped: [String: Any] = ["status": "stopped", "duration": Int(duration), "file": finalOutputPath]
-
-                    // When split, relocate the sidecars next to the final
-                    // recording. Discovery downstream is by naming convention,
-                    // so we don't report the paths back; a missing sidecar is
-                    // skipped and never fails the recording.
-                    if split {
-                        let finalSidecars = AudioMixer.sidecarURLs(forBase: finalURL)
-                        let moves: [(temp: URL, final: URL)] = [
-                            (mixer.meSidecarURL, finalSidecars.me),
-                            (mixer.themSidecarURL, finalSidecars.them),
-                            (mixer.speechSidecarURL, finalSidecars.speech),
-                        ]
-                        for move in moves {
-                            guard FileManager.default.fileExists(atPath: move.temp.path) else { continue }
-                            try? moveReplacing(from: move.temp, to: move.final)
-                        }
-                    }
-
-                    emitJSON(stopped)
-                    exit(0)
-                } catch {
-                    // Name every surviving copy of the audio: the finished mix
-                    // (present when only the move into the vault failed, since
-                    // finalize deletes the stream temps on its success path)
-                    // and the per-stream PCM temps. A failed stop must not
-                    // leave the only copy of the meeting unfindable.
-                    var salvage = mixer.salvageablePaths
-                    if FileManager.default.fileExists(atPath: tempOutputURL.path) {
-                        salvage.insert(tempOutputURL.path, at: 0)
-                    }
-                    var message = "Failed to finalize recording: \(error.localizedDescription)"
-                    if !salvage.isEmpty {
-                        message += " — captured audio preserved at: \(salvage.joined(separator: ", "))"
-                    }
-                    emitJSON(["status": "error", "message": message])
-                    exit(1)
-                }
-            }
+            finish(reason: "stop file")
+            return
+        }
+        if getppid() == 1 {
+            finish(reason: "parent process exited")
             return
         }
 
@@ -336,8 +529,10 @@ if #available(macOS 13.0, *) {
     }
     ticker.resume()
 
-    // Keep run loop alive
-    RunLoop.current.run(until: Date.distantFuture)
+    // Keep run loop alive (and the signal sources with it).
+    withExtendedLifetime(signalSources) {
+        RunLoop.current.run(until: Date.distantFuture)
+    }
 
 } else {
     // Unreachable in practice: the package targets macOS 13.3 (the whisper
