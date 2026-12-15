@@ -64,7 +64,13 @@ let deployBinaryFrom = null; // set when we need to copy a fresh binary into DES
 let sha;
 if (withSwift) {
 	console.log("deploy-local: building Swift helper...");
-	execFileSync("swift", ["build", "-c", "release"], {
+	// --build-system native: Swift 6.4's default (swiftbuild) system stamps the
+	// binary's SDK version as the deployment target (13.3). Metal keys its
+	// linked-on-or-after behaviour off that stamp, and under it ggml's embedded
+	// shaders fail to compile, so `transcribe` aborts with "computeFunction must
+	// not be nil". The native build system records the real SDK. Older
+	// toolchains (CI) already default to native, so this changes nothing there.
+	execFileSync("swift", ["build", "-c", "release", "--build-system", "native"], {
 		cwd: "swift-helper",
 		stdio: "inherit",
 	});

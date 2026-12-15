@@ -35,7 +35,7 @@ recorder helper captures system audio with a Core Audio process tap on macOS
 
 ```bash
 npm run build        # tsc -noEmit typecheck + esbuild production bundle -> main.js
-npm run build:swift  # swift build -c release -> swift-helper/.build/release/SystemRecorder
+npm run build:swift  # swift build -c release --build-system native -> swift-helper/.build/release/SystemRecorder
 npm run build:all    # swift then JS
 npm run lint         # eslint .
 npm test             # vitest run
