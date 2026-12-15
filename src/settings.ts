@@ -102,6 +102,12 @@ export interface SystemRecordingSettings {
 	autoTranscribe: boolean;
 	/** Auto-discard a just-stopped recording that had no speech (needs auto-transcribe). */
 	discardSilentRecordings: boolean;
+	/**
+	 * While recording, follow the Zoom desktop app's mute state: when you're
+	 * muted in Zoom, your microphone is recorded as silence (#178). Needs the
+	 * Accessibility permission for Obsidian; the ribbon toggle works without it.
+	 */
+	followZoomMute: boolean;
 	actionItemsAsTasks: boolean;
 	/**
 	 * How many days of open meeting follow-ups the dashboard shows by default.
@@ -365,6 +371,7 @@ export const DEFAULT_SETTINGS: SystemRecordingSettings = {
 	insertTranscript: true,
 	autoTranscribe: true,
 	discardSilentRecordings: true,
+	followZoomMute: true,
 	actionItemsAsTasks: true,
 	followUpHorizonDays: 45,
 	googleClientId: "",
@@ -2645,6 +2652,18 @@ export class SystemRecordingSettingTab extends PluginSettingTab {
 			);
 
 		this.addMicrophoneSetting(containerEl);
+
+        new Setting(containerEl)
+            .setName(s.settings.followZoomMute.name)
+            .setDesc(s.settings.followZoomMute.desc)
+            .addToggle((toggle) =>
+                toggle
+                    .setValue(this.plugin.settings.followZoomMute)
+                    .onChange(async (value) => {
+                        this.plugin.settings.followZoomMute = value;
+                        await this.plugin.saveSettings();
+                    })
+            );
 
 		this.addFolderField(
 			new Setting(containerEl)

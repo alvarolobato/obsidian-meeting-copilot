@@ -6,10 +6,28 @@ export const en = {
 		openDashboard: "Open meetings dashboard",
 		recordForMeeting: (title: string) => `Record for “${title}”`,
 		newAdhoc: "New ad-hoc meeting",
+		stoppingRecording: "Stopping recording… saving the audio",
+	},
+	// Ribbon mic-mute indicator, shown only while recording (#178).
+	micMute: {
+		mutedZoom: "Microphone muted (following Zoom). Click to record your mic anyway.",
+		mutedManual: "Microphone muted (manual). Click to record your mic again.",
+		liveZoom: "Recording your microphone (Zoom: unmuted). Click to mute.",
+		liveManual: "Recording your microphone (manual). Click to mute.",
+		liveNoZoom: "Recording your microphone. Zoom mute not detected. Click to mute.",
+		liveNoPermission:
+			"Recording your microphone. Following Zoom mute needs the Accessibility permission. Click to mute.",
+		liveOff: "Recording your microphone. Click to mute.",
+		statusMuted: "Microphone muted",
+		accessibilityNeeded:
+			"To follow Zoom's mute while recording, allow Obsidian under System Settings → Privacy & Security → Accessibility. Until then, use the mic icon in the ribbon to mute.",
+		openAccessibility: "Open Accessibility settings",
+		muteFailed: "Couldn't change the microphone mute. Is a recording running?",
 	},
 	commands: {
 		startRecording: "Start unplanned meeting",
 		stopRecording: "Stop recording",
+		toggleMicMute: "Toggle microphone mute (while recording)",
 		authenticateCalendar: "Authenticate calendar",
 		toggleCalendarAutoRecording: "Toggle calendar auto-recording",
 		openAgenda: "Open meeting agenda",
@@ -414,6 +432,10 @@ export const en = {
 		compressedRecordings: {
 			name: "Compressed recordings (m4a)",
 			desc: "Save recordings as AAC .m4a (~28 MB/hour) instead of WAV (~173 MB/hour). Same mono 24 kHz audio either way; transcription handles both. Only affects new recordings.",
+		},
+		followZoomMute: {
+			name: "Follow Zoom mute",
+			desc: "While recording, when you're muted in the Zoom desktop app your microphone is recorded as silence, so side comments stay out of the transcript. Needs the Accessibility permission for Obsidian (System Settings → Privacy & Security → Accessibility). The mic icon in the ribbon shows the state while recording and lets you mute or unmute manually. Changes apply from the next recording.",
 		},
 		microphone: {
 			name: "Microphone",

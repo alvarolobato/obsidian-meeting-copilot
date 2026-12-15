@@ -1,4 +1,4 @@
-import { Component, FileSystemAdapter, MarkdownRenderer, MarkdownView, Menu, normalizePath, Notice, Platform, Plugin, setIcon, TFile, TFolder } from "obsidian";
+import { Component, FileSystemAdapter, MarkdownRenderer, MarkdownView, Menu, normalizePath, Notice, Platform, Plugin, setIcon, setTooltip, TFile, TFolder } from "obsidian";
 import {
     DEFAULT_SETTINGS,
     inferSttApiType,
@@ -160,6 +160,8 @@ import {
 } from "./calendar/directoryCache";
 import { maxRecordingAction } from "./recordings/maxRecordingLength";
 import { silenceAutoStopAction } from "./recordings/silenceAutoStop";
+import type { MicMuteSource } from "./recordings/micMute";
+import { MicMuteController } from "./recordings/micMuteController";
 import { findExpiredRecordings, underFolder } from "./recordings/retention";
 
 /** Note section that holds personal action-item checkboxes (obsidian-tasks compatible). */
@@ -383,6 +385,18 @@ export default class SystemRecordingPlugin extends Plugin {
     /** How many waiting jobs the hover popover lists before collapsing the rest into "+N more". */
     private static readonly QUEUE_POPOVER_LIMIT = 5;
     private ribbonIconEl: HTMLElement | null = null;
+    /** Ribbon mic-mute indicator, visible only while recording (#178). */
+    private micMuteRibbonEl: HTMLElement | null = null;
+    /** Mic-mute state of the running recording (Zoom-followed + manual override). */
+    private readonly micMute = new MicMuteController({
+        writeControl: (command) => this.recorder.setMicControl(command),
+        render: (view) => this.renderMicMute(view),
+        onWriteFailed: () => new Notice(t().micMute.muteFailed),
+        onPermissionNeeded: () => this.showAccessibilityNotice(),
+        log: (event, data) => mcLog("recorder", event, data),
+    });
+    /** Status-bar glyph shown while the mic is muted; lives in the recording bar. */
+    private recMuteEl: HTMLElement | null = null;
 	private oauth = new GoogleOAuth(
 		{
 			getCredentials: () => {
@@ -540,6 +554,14 @@ export default class SystemRecordingPlugin extends Plugin {
             t().ribbon.toggleRecording,
             (evt) => this.onRibbonClick(evt)
         );
+        // Mic-mute indicator next to the record button: hidden until a
+        // recording starts; red while the mic is muted, gray while recorded.
+        this.micMuteRibbonEl = this.addRibbonIcon(
+            "mic-off",
+            t().micMute.liveOff,
+            () => this.toggleMicMute()
+        );
+        this.micMuteRibbonEl.addClasses(["mc-mic-mute", "system-recording-hidden"]);
 
         // Meeting agenda sidebar view
         this.registerView(
@@ -610,6 +632,16 @@ export default class SystemRecordingPlugin extends Plugin {
             id: "start-recording",
             name: t().commands.startRecording,
             callback: () => void this.startAdHocMeeting(),
+        });
+
+        this.addCommand({
+            id: "toggle-mic-mute",
+            name: t().commands.toggleMicMute,
+            checkCallback: (checking) => {
+                if (!this.recorder.isRecording || this.recorder.hasStopBeenSignaled) return false;
+                if (!checking) this.toggleMicMute();
+                return true;
+            },
         });
 
         this.addCommand({
@@ -765,6 +797,16 @@ export default class SystemRecordingPlugin extends Plugin {
         // Recorder callbacks
         this.recorder.onStatus = (status: RecorderStatus) =>
             this.handleStatus(status);
+        // Once a stop is requested the helper is finalizing: mute changes no
+        // longer apply, so hide the indicator rather than offer a dead toggle.
+        this.recorder.onStopRequested = () => {
+            this.micMute.dispose();
+            this.micMuteRibbonEl?.addClass("system-recording-hidden");
+            // Finalizing can take a while on a long meeting: blink the record
+            // button until the helper reports `stopped` so the user can see
+            // the stop is in progress (and further clicks are ignored).
+            this.setRibbonStopping(true);
+        };
         this.recorder.onError = (message: string) => {
             this.notifyRecordingError(message);
             // Fatal failures (spawn error / non-zero exit / terminal "error"
@@ -1152,6 +1194,10 @@ export default class SystemRecordingPlugin extends Plugin {
      * meeting, exactly as before.
      */
     private onRibbonClick(evt: MouseEvent): void {
+        // A stop is already finalizing (or its file is still being linked):
+        // the blinking button is the feedback; extra clicks must not queue a
+        // second stop or start a new meeting mid-wind-down.
+        if (this.isStopInProgress() || this.attaching) return;
         if (this.recorder.isRecording) {
             this.stopRecording();
             return;
@@ -1374,11 +1420,16 @@ export default class SystemRecordingPlugin extends Plugin {
                 // one fresh chance to deep-link to System Settings.
                 this.screenSettingsOpened = false;
                 const inputDeviceUid = await this.resolveInputDeviceUid(binaryPath);
-                this.recorder.start(binaryPath, absolutePath, {
+                const spawned = this.recorder.start(binaryPath, absolutePath, {
                     split: this.shouldSeparateSpeakers(),
                     format,
                     inputDeviceUid,
+                    followZoomMute: this.settings.followZoomMute,
                 });
+                // Every recording starts with the mic live and no override —
+                // but only a recording that actually started (a start that hit
+                // a still-finalizing run must not wipe that run's state).
+                if (spawned) this.micMute.reset(this.settings.followZoomMute);
                 this.recordingStartTime = Date.now();
                 this.maxRecordingCancelled = false;
                 this.silenceCancelled = false;
@@ -7137,6 +7188,11 @@ export default class SystemRecordingPlugin extends Plugin {
                 this.lastWarningAt = now;
                 new Notice(msg);
             }
+        } else if (status.status === "zoom-mute") {
+            this.micMute.onZoomStatus(status.state);
+        } else if (status.status === "mic") {
+            // The helper confirms each applied change — the mute intervals.
+            this.micMute.onMicStatus(status.muted);
         } else if (status.status === "recording") {
             // Live silence signal for checkSilenceAutoStop, read on the next
             // duration-timer tick. The helper heartbeats roughly every 0.5s,
@@ -7202,6 +7258,9 @@ export default class SystemRecordingPlugin extends Plugin {
             this.recTimeEl = this.statusBarEl.createSpan({ cls: "mc-rec-time" });
             this.recQueueEl = this.statusBarEl.createSpan({
                 cls: "mc-rec-queue",
+            });
+            this.recMuteEl = this.statusBarEl.createSpan({
+                cls: "mc-rec-mute",
             });
         }
         this.lastDurationTickAt = Date.now();
@@ -7315,6 +7374,7 @@ export default class SystemRecordingPlugin extends Plugin {
         // The recording spans live inside the bar we just emptied.
         this.recTimeEl = null;
         this.recQueueEl = null;
+        this.recMuteEl = null;
     }
 
     private hideStatusBar() {
@@ -7396,6 +7456,85 @@ export default class SystemRecordingPlugin extends Plugin {
                 this.ribbonIconEl.removeClass("is-recording");
             }
         }
+        // Any explicit recording/idle transition ends the "stopping" blink.
+        this.setRibbonStopping(false);
+        this.micMuteRibbonEl?.toggleClass("system-recording-hidden", !recording);
+        if (recording) this.micMute.render();
+        else this.micMute.dispose();
+    }
+
+    /**
+     * Record button "stopping" state: solid red while recording, blinking
+     * (and click-blocked) from the stop request until the helper finishes.
+     */
+    private setRibbonStopping(stopping: boolean): void {
+        const el = this.ribbonIconEl;
+        if (!el) return;
+        if (el.hasClass("is-stopping") === stopping) return;
+        el.toggleClass("is-stopping", stopping);
+        el.setAttribute("aria-disabled", stopping ? "true" : "false");
+        setTooltip(
+            el,
+            stopping ? t().ribbon.stoppingRecording : t().ribbon.toggleRecording
+        );
+    }
+
+    /** Ribbon click / command: manual override to the opposite of what's shown (#178). */
+    private toggleMicMute(): void {
+        if (!this.recorder.isRecording || this.recorder.hasStopBeenSignaled) {
+            new Notice(t().micMute.muteFailed);
+            return;
+        }
+        this.micMute.toggle();
+    }
+
+    private renderMicMute(view: { muted: boolean; source: MicMuteSource }): void {
+        const { muted, source } = view;
+        const m = t().micMute;
+        let tip: string;
+        switch (source) {
+            case "manual":
+                tip = muted ? m.mutedManual : m.liveManual;
+                break;
+            case "zoom":
+                tip = muted ? m.mutedZoom : m.liveZoom;
+                break;
+            case "zoom-no-permission":
+                tip = m.liveNoPermission;
+                break;
+            case "zoom-unavailable":
+                tip = m.liveNoZoom;
+                break;
+            default:
+                tip = m.liveOff;
+        }
+        const el = this.micMuteRibbonEl;
+        if (el) {
+            el.toggleClass("is-muted", muted);
+            el.setAttribute("aria-label", tip);
+            el.setAttribute("aria-pressed", String(muted));
+            setTooltip(el, tip, { placement: "right" });
+        }
+        if (this.recMuteEl) {
+            this.recMuteEl.empty();
+            if (muted) {
+                setIcon(this.recMuteEl, "mic-off");
+                setTooltip(this.recMuteEl, m.statusMuted);
+            }
+        }
+    }
+
+    /** Hint that following Zoom needs Accessibility (the controller shows it once per session). */
+    private showAccessibilityNotice(): void {
+        actionNotice(t().micMute.accessibilityNeeded, t().micMute.openAccessibility, () => {
+            execFile(
+                "open",
+                ["x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"],
+                (err) => {
+                    if (err) console.warn("Failed to open Accessibility settings", err);
+                }
+            );
+        });
     }
 
     /**

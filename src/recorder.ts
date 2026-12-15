@@ -3,6 +3,7 @@ import * as path from "path";
 import * as fs from "fs";
 import * as os from "os";
 import type { RecordingFormat } from "./transcribe/sidecar";
+import type { MicControlCommand } from "./recordings/micMute";
 import { formatLogData } from "./util/logLine";
 
 export type { RecordingFormat };
@@ -10,7 +11,13 @@ export type { RecordingFormat };
 export interface RecorderStatus {
     // "warning" is non-fatal (e.g. a device-change capture restart failed);
     // recording continues.
-    status: "recording" | "stopped" | "error" | "warning";
+    // "zoom-mute" reports Zoom's detected mute state (`state`); "mic" confirms
+    // the helper applied a mute change (`muted`). Both only on change (#178).
+    status: "recording" | "stopped" | "error" | "warning" | "zoom-mute" | "mic";
+    /** `zoom-mute` only: "muted" | "unmuted" | "unknown" | "no-permission". */
+    state?: string;
+    /** `mic` only: whether mic buffers are now replaced by silence. */
+    muted?: boolean;
     duration?: number;
     file?: string;
     message?: string;
@@ -33,6 +40,11 @@ export interface RecorderStartOptions {
      * back to the default (the helper emits a non-fatal "warning" status).
      */
     inputDeviceUid?: string;
+    /**
+     * Ask the helper to report Zoom's mute state (via Accessibility) while
+     * recording (#178). The plugin decides what to do with it.
+     */
+    followZoomMute?: boolean;
 }
 
 /** An input (microphone) device the user can pick, from the helper's `list-devices`. */
@@ -171,6 +183,8 @@ export class Recorder {
     private process: ChildProcess | null = null;
     private _isRecording = false;
     private stopFilePath: string | null = null;
+    /** File the helper polls for "muted"/"live" mic commands (#178). */
+    private controlFilePath: string | null = null;
     /** Basename of the output path — correlates start/stop/exit in console exports (#129). */
     private sessionId: string | null = null;
     /** True after this session's stop-file has been written (#130). */
@@ -179,12 +193,64 @@ export class Recorder {
     private loggedRecording = false;
     /** Injected for unit tests (#130). */
     private readonly writeStopFile: (path: string, data: string) => void;
+    /** Injected for unit tests: atomic control-file write (#178). */
+    private readonly writeControlFile: (path: string, data: string) => void;
 
     onStatus: ((status: RecorderStatus) => void) | null = null;
     onError: ((message: string) => void) | null = null;
+    /** Fired once the stop-file is written (the helper starts finalizing). */
+    onStopRequested: (() => void) | null = null;
 
-    constructor(opts?: { writeStopFile?: (path: string, data: string) => void }) {
+    constructor(opts?: {
+        writeStopFile?: (path: string, data: string) => void;
+        writeControlFile?: (path: string, data: string) => void;
+    }) {
         this.writeStopFile = opts?.writeStopFile ?? ((p, d) => fs.writeFileSync(p, d));
+        this.writeControlFile =
+            opts?.writeControlFile ??
+            ((p, d) => {
+                // tmp + rename so the helper never reads a half-written command.
+                const tmp = `${p}.tmp`;
+                fs.writeFileSync(tmp, d);
+                fs.renameSync(tmp, p);
+            });
+    }
+
+    /**
+     * Send the running helper a mic-mute control command (#178): "auto"
+     * follows Zoom's detected mute, "muted"/"live" is the user's override.
+     * While muted the helper writes silence in place of mic audio (keeping the
+     * timeline aligned). Returns false when not recording or the write failed.
+     */
+    setMicControl(command: MicControlCommand): boolean {
+        // Not once a stop is requested: the helper is finalizing and mute
+        // changes can no longer matter (or be confirmed).
+        if (!this._isRecording || this.stopSignaled || !this.controlFilePath) return false;
+        try {
+            this.writeControlFile(this.controlFilePath, command);
+            log("mic control requested", { session: this.sessionId, command });
+            return true;
+        } catch (e) {
+            log("mic control write failed", {
+                session: this.sessionId,
+                message: e instanceof Error ? e.message : String(e),
+            });
+            return false;
+        }
+    }
+
+    /** Drop this session's control file (the helper also removes it on stop). */
+    private clearControlFile(): void {
+        const p = this.controlFilePath;
+        this.controlFilePath = null;
+        if (!p) return;
+        for (const f of [p, `${p}.tmp`]) {
+            try {
+                fs.rmSync(f, { force: true });
+            } catch {
+                /* ignore */
+            }
+        }
     }
 
     get isRecording(): boolean {
@@ -207,7 +273,8 @@ export class Recorder {
         this.stopSignaled = false;
     }
 
-    start(binaryPath: string, outputPath: string, opts?: RecorderStartOptions): void {
+    /** Returns true when a helper was spawned (false: a run is still active). */
+    start(binaryPath: string, outputPath: string, opts?: RecorderStartOptions): boolean {
         if (this._isRecording) {
             // A start slipped past the caller's own guard while a prior run was
             // still finalizing — log it, since the caller may have already
@@ -216,7 +283,7 @@ export class Recorder {
                 session: this.sessionId,
                 outputPath,
             });
-            return;
+            return false;
         }
 
         const stopFile = path.join(
@@ -238,6 +305,15 @@ export class Recorder {
         if (opts?.inputDeviceUid) {
             spawnArgs.push("--input-device", opts.inputDeviceUid);
         }
+        // Mic mute control (#178): always armed so the manual toggle works
+        // even with Zoom following off.
+        const controlFile = path.join(
+            os.tmpdir(),
+            `system-recorder-control-${Date.now()}`
+        );
+        this.controlFilePath = controlFile;
+        spawnArgs.push("--control-file", controlFile);
+        if (opts?.followZoomMute) spawnArgs.push("--follow-zoom-mute");
 
         log("spawning helper", {
             session: this.sessionId,
@@ -300,6 +376,7 @@ export class Recorder {
             this._isRecording = false;
             this.process = null;
             this.stopFilePath = null;
+            this.clearControlFile();
             this.stopSignaled = false;
             log("helper exited", {
                 session,
@@ -321,6 +398,7 @@ export class Recorder {
             this._isRecording = false;
             this.process = null;
             this.stopFilePath = null;
+            this.clearControlFile();
             this.stopSignaled = false;
             log("helper spawn error", {
                 session: this.sessionId,
@@ -328,6 +406,7 @@ export class Recorder {
             });
             this.onError?.(err.message);
         });
+        return true;
     }
 
     stop(): void {
@@ -344,6 +423,7 @@ export class Recorder {
             try {
                 this.writeStopFile(this.stopFilePath, "stop");
                 this.stopSignaled = true;
+                this.onStopRequested?.();
             } catch (e) {
                 // If /tmp is unwritable, try to terminate the helper so the UI
                 // is not stuck in a recording state (#127).
