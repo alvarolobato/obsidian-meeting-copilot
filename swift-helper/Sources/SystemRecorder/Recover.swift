@@ -84,7 +84,7 @@ func runRecover(_ args: [String]) -> Never {
             outputURL: mixURL, format: format, split: split
         )
         duration = try mixer.finalize(beforeDeletingInputs: {
-            writeMixComplete(workDir: workDir, mix: mixURL)
+            try writeMixComplete(workDir: workDir, mix: mixURL, unreadable: mixer.unreadableStreamPaths)
         })
     } catch {
         // Mixing failed: finalize only deletes the raw temps on success, so

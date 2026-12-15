@@ -107,8 +107,21 @@ describe("InProgressSessions", () => {
 		expect(store.snapshot(dir, self).completedMix).toBeNull(); // mix not there
 		fs.writeFileSync(path.join(dir, "recovered.m4a"), "x");
 		expect(store.snapshot(dir, self).completedMix).toBe(path.join(dir, "recovered.m4a"));
+		fs.writeFileSync(
+			path.join(dir, "mix-complete.json"),
+			JSON.stringify({ mix: "recovered.m4a", unreadable: [path.join(dir, "mic.wav")] })
+		);
+		expect(store.snapshot(dir, self).completedUnreadable).toEqual([path.join(dir, "mic.wav")]);
 		fs.writeFileSync(path.join(dir, "mix-complete.json"), JSON.stringify({ mix: "../escape.m4a" }));
 		expect(store.snapshot(dir, self).completedMix).toBeNull();
+	});
+
+	it("reserves the output stems of this vault's other sessions", () => {
+		const a = store.create("100-a", { ...manifest, recordingPath: "Meetings/Recordings/a.m4a" });
+		store.create("100-b", { ...manifest, recordingPath: "Meetings/Recordings/b.wav" });
+		store.create("100-c", { ...manifest, vaultBasePath: "/other", recordingPath: "Meetings/Recordings/c.m4a" });
+		expect([...store.reservedStems("/vault")].sort()).toEqual(["Meetings/Recordings/a", "Meetings/Recordings/b"]);
+		expect([...store.reservedStems("/vault", a)]).toEqual(["Meetings/Recordings/b"]);
 	});
 
 	it("updates the manifest (note renamed mid-recording)", () => {

@@ -102,6 +102,23 @@ export class InProgressSessions {
 		}
 	}
 
+	/**
+	 * Vault paths (without extension) that live or unfinished sessions of this
+	 * vault will write to, except `exceptDir`'s own. A recording keeps its
+	 * output in its session folder until stop, so the vault alone can't show
+	 * the path is taken; new recordings and recoveries must avoid these.
+	 */
+	reservedStems(vaultBasePath: string, exceptDir?: string): Set<string> {
+		const out = new Set<string>();
+		for (const dir of this.list()) {
+			if (dir === exceptDir) continue;
+			const m = this.readManifest(dir);
+			if (!m || nodePath.resolve(m.vaultBasePath) !== nodePath.resolve(vaultBasePath)) continue;
+			out.add(m.recordingPath.replace(/\.(wav|m4a)$/i, ""));
+		}
+		return out;
+	}
+
 	/** Session folders under the root (empty when the root doesn't exist). */
 	list(): string[] {
 		try {
@@ -138,17 +155,27 @@ export class InProgressSessions {
 			}
 		}
 		let completedMix: string | null = null;
+		let completedUnreadable: string[] = [];
 		const marker = readJson(nodePath.join(dir, SESSION_MIX_COMPLETE), (raw) => {
 			try {
-				const v = JSON.parse(raw) as { mix?: unknown };
-				return typeof v.mix === "string" ? v.mix : null;
+				const v = JSON.parse(raw) as { mix?: unknown; unreadable?: unknown };
+				if (typeof v.mix !== "string") return null;
+				return {
+					mix: v.mix,
+					unreadable: Array.isArray(v.unreadable)
+						? v.unreadable.filter((x): x is string => typeof x === "string")
+						: [],
+				};
 			} catch {
 				return null;
 			}
 		});
-		if (marker && !marker.includes("/") && !marker.includes("..")) {
-			const p = nodePath.join(dir, marker);
-			if (fs.existsSync(p)) completedMix = p;
+		if (marker && !marker.mix.includes("/") && !marker.mix.includes("..")) {
+			const p = nodePath.join(dir, marker.mix);
+			if (fs.existsSync(p)) {
+				completedMix = p;
+				completedUnreadable = marker.unreadable;
+			}
 		}
 		const claim = this.readClaim(dir);
 		let ageMs = 0;
@@ -163,6 +190,7 @@ export class InProgressSessions {
 			rawStreamBytes,
 			mixFile,
 			completedMix,
+			completedUnreadable,
 			helperAlive: manifest ? isHelperAlive(manifest, dir, this.deps(self)) : false,
 			resultFileExists: result ? fs.existsSync(result.file) : false,
 			recordingExists: manifest
@@ -240,7 +268,7 @@ export class InProgressSessions {
 	// MARK: markers
 
 	/** Records where a finished take lives (as the helper's own result.json does). */
-	writeResult(dir: string, result: SessionResult): void {
+	writeResult(dir: string, result: SessionResult & { unreadable?: string[] }): void {
 		writeJsonAtomic(nodePath.join(dir, SESSION_RESULT), result);
 	}
 

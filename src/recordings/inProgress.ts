@@ -310,15 +310,18 @@ export type SessionAction =
 	| { kind: "adopt"; resultFile: string; unreadable: string[] }
 	/** Dead helper left raw streams: repair + `recover`, then adopt. */
 	| { kind: "recover" }
-	/** Dead helper left a finished mix it never moved into the vault. */
-	| { kind: "move-mix"; mixFile: string }
+	/**
+	 * Dead helper left a finished mix it never moved into the vault.
+	 * `unreadable`: raw streams a partial recovery kept for the user.
+	 */
+	| { kind: "move-mix"; mixFile: string; unreadable: string[] }
 	/**
 	 * Transcribed, but a partial recovery left unreadable raw streams: keep
 	 * those for the user (never re-transcribe, never delete them).
 	 */
 	| { kind: "keep-partial"; unreadable: string[] }
 	/** Fully handled already, or nothing salvageable: remove. */
-	| { kind: "discard"; reason: "done" | "empty" | "invalid-stale" };
+	| { kind: "discard"; reason: "done" | "empty" };
 
 export interface SessionSnapshot {
 	manifest: SessionManifest | null;
@@ -332,6 +335,8 @@ export interface SessionSnapshot {
 	 * sidecars; raw inputs may be partly deleted), when it still exists.
 	 */
 	completedMix: string | null;
+	/** Unreadable raw streams named by the mix-complete marker (partial recovery). */
+	completedUnreadable: string[];
 	helperAlive: boolean;
 	/** Whether the finished file named by `result` still exists. */
 	resultFileExists: boolean;
@@ -348,19 +353,15 @@ export interface SessionSnapshot {
 
 /** A WAV header alone is well under this; anything more holds audio. */
 const MIN_AUDIO_BYTES = 4096 + 1024;
-/** An unreadable session folder is only removed once this old. */
-export const INVALID_SESSION_MAX_AGE_MS = 7 * 24 * 3600_000;
 
 export function planSessionAction(
 	snap: SessionSnapshot,
 	vaultBasePath: string
 ): SessionAction {
 	const m = snap.manifest;
-	if (!m) {
-		return snap.ageMs > INVALID_SESSION_MAX_AGE_MS
-			? { kind: "discard", reason: "invalid-stale" }
-			: { kind: "skip", reason: "invalid" };
-	}
+	// An unreadable manifest can't say which vault owns the folder, and the
+	// folder may hold the only copy of a meeting: never delete it on our own.
+	if (!m) return { kind: "skip", reason: "invalid" };
 	if (nodePath.resolve(m.vaultBasePath) !== nodePath.resolve(vaultBasePath)) {
 		// Another vault's plugin owns it; leave it alone silently.
 		return { kind: "skip", reason: "foreign-vault" };
@@ -385,9 +386,11 @@ export function planSessionAction(
 	// A completed mix wins over leftover raw bytes: those may be half-deleted
 	// inputs (or a partial recovery's unreadable stream), and re-mixing them
 	// would replace a finished take with a worse one.
-	if (snap.completedMix) return { kind: "move-mix", mixFile: snap.completedMix };
+	if (snap.completedMix) {
+		return { kind: "move-mix", mixFile: snap.completedMix, unreadable: snap.completedUnreadable };
+	}
 	if (snap.rawStreamBytes > MIN_AUDIO_BYTES) return { kind: "recover" };
-	if (snap.mixFile) return { kind: "move-mix", mixFile: snap.mixFile };
+	if (snap.mixFile) return { kind: "move-mix", mixFile: snap.mixFile, unreadable: [] };
 	// The helper finished but the result marker was lost (or never written by
 	// an older helper): the take is already at its vault path.
 	if (snap.recordingExists) {

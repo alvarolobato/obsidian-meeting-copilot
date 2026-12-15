@@ -1432,7 +1432,10 @@ export default class SystemRecordingPlugin extends Plugin {
                     adapter,
                     recFolder,
                     meeting.basename,
-                    format
+                    format,
+                    adapter instanceof FileSystemAdapter
+                        ? this.sessions.reservedStems(adapter.getBasePath())
+                        : undefined
                 );
                 this.currentMeetingNotePath = meeting.notePath;
                 this.currentMeetingNote = meeting.note ?? null;
@@ -7659,7 +7662,7 @@ export default class SystemRecordingPlugin extends Plugin {
     private async rebuildInterruptedTake(
         dir: string,
         manifest: SessionManifest,
-        action: { kind: "recover" } | { kind: "move-mix"; mixFile: string }
+        action: { kind: "recover" } | { kind: "move-mix"; mixFile: string; unreadable: string[] }
     ): Promise<
         | { kind: "ok"; path: string; unreadable: string[] }
         | { kind: "busy" }
@@ -7675,8 +7678,19 @@ export default class SystemRecordingPlugin extends Plugin {
         const base = rec.slice(slash + 1).replace(/\.(wav|m4a)$/i, "");
         try {
             if (folder && !(await adapter.exists(folder))) await adapter.mkdir(folder);
-            const target = await this.uniqueRecordingPath(adapter, folder, base, manifest.format);
+            const target = await this.uniqueRecordingPath(
+                adapter,
+                folder,
+                base,
+                manifest.format,
+                this.sessions.reservedStems(manifest.vaultBasePath, dir)
+            );
             const absTarget = path.join(manifest.vaultBasePath, target);
+            // Reserve the target before anything is written there: a recording
+            // started meanwhile (or another scan) sees it as taken, and if we
+            // are interrupted after the file lands, the session still points
+            // at it.
+            this.sessions.updateManifest(dir, (m) => ({ ...m, recordingPath: target }));
             if (action.kind === "move-mix") {
                 try {
                     moveFileSync(action.mixFile, absTarget);
@@ -7687,6 +7701,7 @@ export default class SystemRecordingPlugin extends Plugin {
                         status: "stopped",
                         file: absTarget,
                         reason: "moved",
+                        unreadable: action.unreadable,
                     });
                 } catch (e) {
                     // Nothing moved: the mix is still in the session folder.
@@ -7709,7 +7724,7 @@ export default class SystemRecordingPlugin extends Plugin {
                         /* sidecars are optional: the take falls back to the mix */
                     }
                 }
-                return { kind: "ok", path: target, unreadable: [] };
+                return { kind: "ok", path: target, unreadable: action.unreadable };
             }
             const binaryPath = await this.ensureHelperRuntime();
             // Unloaded while provisioning: abandonRecoveries() already ran, so
@@ -9181,8 +9196,12 @@ export default class SystemRecordingPlugin extends Plugin {
         adapter: import("obsidian").DataAdapter,
         folder: string,
         basename: string,
-        ext: RecordingFormat
+        ext: RecordingFormat,
+        reserved: Set<string> = new Set()
     ): Promise<string> {
+        // `reserved`: stems live/unfinished recording sessions will write to
+        // (their output only appears in the vault at stop), so a new
+        // recording or recovery can't pick the same path and be overwritten.
         // normalizePath drops the leading slash when folder is "" (vault root).
         // A stem is taken if its primary file OR any of its convention-based
         // sidecars already exist, in either format: on stop the split sidecars
@@ -9190,6 +9209,7 @@ export default class SystemRecordingPlugin extends Plugin {
         // convention, so a pre-existing file at one of those paths (e.g. an
         // orphaned sidecar) would otherwise be silently overwritten.
         const stemTaken = async (stem: string): Promise<boolean> => {
+            if (reserved.has(normalizePath(stem))) return true;
             for (const fmt of RECORDING_FORMATS) {
                 if (await adapter.exists(normalizePath(`${stem}.${fmt}`))) {
                     return true;

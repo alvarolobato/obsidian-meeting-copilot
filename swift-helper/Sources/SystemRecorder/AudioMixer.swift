@@ -542,7 +542,7 @@ final class AudioMixer: @unchecked Sendable {
     ///   session's "mix complete" commit point (see `writeMixComplete`), so an
     ///   interruption during input cleanup resumes from the finished mix
     ///   instead of re-mixing partial inputs.
-    func finalize(beforeDeletingInputs: (() -> Void)? = nil) throws -> Double {
+    func finalize(beforeDeletingInputs: (() throws -> Void)? = nil) throws -> Double {
         closeStream(systemStream)
         closeStream(micStream)
 
@@ -566,7 +566,10 @@ final class AudioMixer: @unchecked Sendable {
             writeSplitSidecars()
         }
 
-        beforeDeletingInputs?()
+        // If the commit marker can't be persisted, keep every input: a raw
+        // input must never be deleted without the marker that says the mix
+        // replacing it is complete.
+        try beforeDeletingInputs?()
 
         // Cleanup temp files — only the ones actually consumed: an unreadable
         // stream in recovery mode is the user's audio, not ours to delete.

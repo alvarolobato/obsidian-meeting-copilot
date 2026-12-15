@@ -179,6 +179,7 @@ describe("planSessionAction", () => {
 		rawStreamBytes: 0,
 		mixFile: null,
 		completedMix: null,
+		completedUnreadable: [],
 		helperAlive: false,
 		resultFileExists: false,
 		recordingExists: false,
@@ -190,11 +191,11 @@ describe("planSessionAction", () => {
 	});
 	const result = { status: "stopped" as const, file: "/vault/Meetings/Recordings/a.m4a" };
 
-	it("skips unreadable manifests (until stale) and other vaults, silently", () => {
+	it("never deletes a session with an unreadable manifest (however old); skips other vaults", () => {
 		expect(planSessionAction(snap({ manifest: null }), "/vault")).toEqual({ kind: "skip", reason: "invalid" });
-		expect(planSessionAction(snap({ manifest: null, ageMs: 8 * 24 * 3600_000 }), "/vault")).toEqual({
-			kind: "discard",
-			reason: "invalid-stale",
+		expect(planSessionAction(snap({ manifest: null, ageMs: 365 * 24 * 3600_000 }), "/vault")).toEqual({
+			kind: "skip",
+			reason: "invalid",
 		});
 		expect(planSessionAction(snap({}), "/other")).toEqual({ kind: "skip", reason: "foreign-vault" });
 	});
@@ -229,8 +230,11 @@ describe("planSessionAction", () => {
 
 	it("moves a completed mix rather than re-mixing leftover (possibly half-deleted) inputs", () => {
 		expect(
-			planSessionAction(snap({ completedMix: "/w/recovered.m4a", rawStreamBytes: 10_000_000 }), "/vault")
-		).toEqual({ kind: "move-mix", mixFile: "/w/recovered.m4a" });
+			planSessionAction(
+				snap({ completedMix: "/w/recovered.m4a", completedUnreadable: ["/w/mic.wav"], rawStreamBytes: 10_000_000 }),
+				"/vault"
+			)
+		).toEqual({ kind: "move-mix", mixFile: "/w/recovered.m4a", unreadable: ["/w/mic.wav"] });
 	});
 
 	it("adopts a finished take whose file exists, even if the helper pid looks alive", () => {
@@ -256,6 +260,7 @@ describe("planSessionAction", () => {
 		expect(planSessionAction(snap({ mixFile: "/w/recording.m4a" }), "/vault")).toEqual({
 			kind: "move-mix",
 			mixFile: "/w/recording.m4a",
+			unreadable: [],
 		});
 	});
 

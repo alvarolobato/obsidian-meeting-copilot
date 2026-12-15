@@ -56,19 +56,24 @@ private func writeIgnoringErrors(_ fd: Int32, _ text: String) {
 let mixCompleteMarkerName = "mix-complete.json"
 
 /// Commit point between mixing and deleting the raw inputs: names the
-/// finished mix (its sidecars follow by naming convention). Written
-/// atomically; a session carrying it is resumed by moving that mix, never by
-/// re-mixing (possibly half-deleted) inputs.
-func writeMixComplete(workDir: URL?, mix: URL) {
-    guard let workDir,
-          let data = try? JSONSerialization.data(withJSONObject: ["mix": mix.lastPathComponent]) else { return }
+/// finished mix (its sidecars follow by naming convention) and any raw
+/// streams that could not be read (partial recovery; kept for the user).
+/// Written atomically (temp file + rename(2)); throws when it can't be
+/// persisted so the caller keeps every input. A session carrying it is
+/// resumed by moving that mix, never by re-mixing (possibly half-deleted)
+/// inputs.
+func writeMixComplete(workDir: URL?, mix: URL, unreadable: [String] = []) throws {
+    guard let workDir else { return }
+    let data = try JSONSerialization.data(withJSONObject: [
+        "mix": mix.lastPathComponent, "unreadable": unreadable,
+    ])
     let tmp = workDir.appendingPathComponent(mixCompleteMarkerName + ".tmp")
     let dest = workDir.appendingPathComponent(mixCompleteMarkerName)
-    do {
-        try data.write(to: tmp)
-        _ = try FileManager.default.replaceItemAt(dest, withItemAt: tmp)
-    } catch {
-        try? data.write(to: dest)
+    try data.write(to: tmp)
+    guard rename(tmp.path, dest.path) == 0 else {
+        let err = String(cString: strerror(errno))
+        try? FileManager.default.removeItem(at: tmp)
+        throw MixerError.writeFailed("could not record the finished mix (\(err))")
     }
 }
 
@@ -398,7 +403,7 @@ if #available(macOS 13.0, *) {
 
             do {
                 let duration = try mixer.finalize(beforeDeletingInputs: {
-                    writeMixComplete(workDir: workDirURL, mix: tempOutputURL)
+                    try writeMixComplete(workDir: workDirURL, mix: tempOutputURL)
                 })
 
                 // Move temp file to final destination
