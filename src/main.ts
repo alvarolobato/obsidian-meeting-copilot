@@ -508,6 +508,8 @@ export default class SystemRecordingPlugin extends Plugin {
 	private readonly instanceId = newSessionId(Date.now());
 	/** `recover` children this instance is running, by session folder. */
 	private recoverRuns = new Map<string, RecoverRun>();
+	/** Session folder of each take awaiting its fresh transcription, by recording vault path. */
+	private takeSessions = new Map<string, string>();
 	/** When an orphaned live helper was first asked to finish, by session folder. */
 	private waitingSince = new Map<string, number>();
 	/** Set once Obsidian is quitting or the plugin unloading: hand off, don't attach. */
@@ -6510,6 +6512,13 @@ export default class SystemRecordingPlugin extends Plugin {
             new Notice(t().notices.transcribeNoNote(recording.basename));
             return null;
         }
+        // Commit point for an interrupted-recording session: the take's
+        // transcript is in the note, so a later load must never append it again
+        // — even if shutdown lands before the session folder is removed.
+        if (fresh) {
+            const sessionDir = this.takeSessions.get(recording.path);
+            if (sessionDir) this.sessions.markTranscribed(sessionDir);
+        }
         // The .me/.them/.speech sidecars are left in place: a later manual
         // re-transcribe reuses them, and the retention sweep ages them out
         // on the same rule as the audio.
@@ -7444,6 +7453,7 @@ export default class SystemRecordingPlugin extends Plugin {
     private settleSession(dir: string | null, outcome: TranscribeOutcome | "linked"): void {
         if (!dir) return;
         this.ownedSessions.delete(dir);
+        for (const [rec, d] of this.takeSessions) if (d === dir) this.takeSessions.delete(rec);
         if (outcome === "cancelled" && this.shuttingDown) {
             this.sessions.release(dir, this.sessionSelf());
             return;
@@ -7660,6 +7670,14 @@ export default class SystemRecordingPlugin extends Plugin {
             if (action.kind === "move-mix") {
                 try {
                     moveFileSync(action.mixFile, absTarget);
+                    // Record where the take went right away, so a quit during
+                    // the sidecar moves or the transcription resumes from it
+                    // instead of finding an empty folder.
+                    this.sessions.writeResult(dir, {
+                        status: "stopped",
+                        file: absTarget,
+                        reason: "moved",
+                    });
                 } catch (e) {
                     // Nothing moved: the mix is still in the session folder.
                     return {
@@ -7776,6 +7794,13 @@ export default class SystemRecordingPlugin extends Plugin {
                 t().notices.recordingError(e instanceof Error ? e.message : String(e))
             );
         }
+        if (this.shuttingDown) {
+            // Unloaded mid-adoption: queue nothing more; the next instance
+            // resumes from the session folder (linking is idempotent).
+            this.ownedSessions.delete(dir);
+            this.sessions.release(dir, this.sessionSelf());
+            return;
+        }
         this.agendaEvents.emit("changed", undefined);
         new Notice(t().notices.recoveredRecording(note.basename), 10_000);
         if (!this.settings.autoTranscribe) {
@@ -7785,6 +7810,7 @@ export default class SystemRecordingPlugin extends Plugin {
         const ac = new AbortController();
         this.cancelPendingAutoTranscribe(recordingPath);
         this.pendingAutoTranscribe.set(recordingPath, ac);
+        this.takeSessions.set(recordingPath, dir);
         void this.resolveIndexedRecording(recordingPath, ac.signal)
             .then((audio): Promise<TranscribeOutcome> | TranscribeOutcome => {
                 this.pendingAutoTranscribe.delete(recordingPath);
@@ -8938,6 +8964,12 @@ export default class SystemRecordingPlugin extends Plugin {
                 } finally {
                     this.agendaEvents.emit("changed", undefined);
                 }
+                if (this.shuttingDown) {
+                    // Unloaded while linking: leave the take (session folder
+                    // intact) for the next instance instead of queuing work
+                    // on a dying one.
+                    return;
+                }
                 // Close the loop: hand the fresh recording to the transcriber.
                 if (this.settings.autoTranscribe) {
                     // The helper writes the recording from a separate process, so
@@ -8952,6 +8984,7 @@ export default class SystemRecordingPlugin extends Plugin {
                     // unique names, but keeps the map single-writer per path).
                     this.cancelPendingAutoTranscribe(link);
                     this.pendingAutoTranscribe.set(link, ac);
+                    if (sessionDir) this.takeSessions.set(link, sessionDir);
                     void this.resolveIndexedRecording(link, ac.signal)
                         .then((audio): Promise<TranscribeOutcome> | TranscribeOutcome => {
                             this.pendingAutoTranscribe.delete(link);

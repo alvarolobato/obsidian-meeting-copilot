@@ -25,11 +25,22 @@ func emitJSON(_ dict: [String: Any]) {
 /// raises an Objective-C exception on EPIPE (crashing the helper the moment
 /// Obsidian quits); a status line nobody can read is simply dropped instead.
 func writeStdoutIgnoringErrors(_ text: String) {
+    writeIgnoringErrors(STDOUT_FILENO, text)
+}
+
+/// stderr counterpart: the plugin pipes stderr too, so after Obsidian exits a
+/// FileHandle.standardError write would raise on EPIPE just the same — and a
+/// diagnostic must never abort a parent-death finalize.
+func writeStderrIgnoringErrors(_ text: String) {
+    writeIgnoringErrors(STDERR_FILENO, text)
+}
+
+private func writeIgnoringErrors(_ fd: Int32, _ text: String) {
     var bytes = Array(text.utf8)
     var offset = 0
     while offset < bytes.count {
         let n = bytes.withUnsafeMutableBytes { raw in
-            write(STDOUT_FILENO, raw.baseAddress!.advanced(by: offset), raw.count - offset)
+            write(fd, raw.baseAddress!.advanced(by: offset), raw.count - offset)
         }
         if n > 0 {
             offset += n
@@ -360,7 +371,7 @@ if #available(macOS 13.0, *) {
         // Cancel the no-audio watchdog so it can't fire during finalize.
         watchdog.cancel()
         try? FileManager.default.removeItem(atPath: stopFilePath)
-        FileHandle.standardError.write(Data("finishing recording: \(reason)\n".utf8))
+        writeStderrIgnoringErrors("finishing recording: \(reason)\n")
 
         Task {
             await captureManager.stopCapture()

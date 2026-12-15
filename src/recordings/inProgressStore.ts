@@ -26,6 +26,7 @@ import {
 	type SessionClaim,
 	type SessionFailure,
 	type SessionManifest,
+	type SessionResult,
 	type SessionSnapshot,
 } from "./inProgress";
 
@@ -222,6 +223,11 @@ export class InProgressSessions {
 	}
 
 	// MARK: markers
+
+	/** Records where a finished take lives (as the helper's own result.json does). */
+	writeResult(dir: string, result: SessionResult): void {
+		writeJsonAtomic(nodePath.join(dir, SESSION_RESULT), result);
+	}
 
 	/** The take was linked and its fresh transcription settled. */
 	markTranscribed(dir: string): void {
