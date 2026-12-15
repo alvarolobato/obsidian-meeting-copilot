@@ -282,6 +282,12 @@ import {
     TaskKind,
     TaskQueue,
 } from "./transcribe/queue";
+import {
+    awaitGate,
+    createGate,
+    enqueueRebuildTakes,
+    takeLabels,
+} from "./transcribe/takeRebuild";
 import { MeetingDetector } from "./detect/meetingDetector";
 import { googleMeetActive, zoomInMeeting } from "./detect/probe";
 import { execFile } from "child_process";
@@ -6416,14 +6422,22 @@ export default class SystemRecordingPlugin extends Plugin {
 
     /**
      * Manual re-transcribe for a note that owns several takes: transcribes every
-     * take to text (through the queue, one at a time), then does a SINGLE atomic
-     * replace of the note's transcript with all takes joined chronologically and
-     * enriches once. All-or-nothing: the note is written only when EVERY take
-     * produced text, so a missing audio file, an empty/partial/failed take, or a
-     * cancellation mid-run leaves the existing (complete) transcript intact
-     * rather than replacing it with a shorter rebuild. `expectedTakes` is the
-     * number of linked takes, so an unresolvable link is caught as a missing
-     * file instead of silently dropped.
+     * take to text (each its own queue task, all enqueued up front so the
+     * popover shows "take 1/N" running and the rest waiting; they still run one
+     * at a time, in order), then does a SINGLE atomic replace of the note's
+     * transcript with all takes joined chronologically and enriches once.
+     * All-or-nothing: the note is written only when EVERY take produced text, so
+     * a missing audio file, an empty/partial/failed take, or a cancellation
+     * mid-run leaves the existing (complete) transcript intact rather than
+     * replacing it with a shorter rebuild. `expectedTakes` is the number of
+     * linked takes, so an unresolvable link is caught as a missing file instead
+     * of silently dropped.
+     *
+     * The enrichment (when enrich-on-transcribe is on) is enqueued with the
+     * takes, so it's visible as waiting from the start, but gated on
+     * `enrichGate`: it only runs once the combined transcript is written, and
+     * quietly drops itself when the rebuild doesn't write (the `finally` opens
+     * the gate with null on every other exit, so it can never hold the queue).
      */
     private async rebuildTranscriptFromTakes(
         note: TFile,
@@ -6451,31 +6465,70 @@ export default class SystemRecordingPlugin extends Plugin {
             new Notice(t().notices.transcribeInProgress);
             return;
         }
+        const enrichGate = createGate<string>();
+        try {
+            enrichGate.open(
+                await this.transcribeTakesAndWrite(note, takes, mode, enrichGate.promise)
+            );
+        } finally {
+            // Any exit that didn't write (incomplete, cancelled, a throw) drops
+            // the pending enrichment quietly instead of leaving it waiting.
+            enrichGate.open(null);
+        }
+    }
+
+    /**
+     * The body of {@link rebuildTranscriptFromTakes} once its preconditions
+     * pass: enqueues the takes (and the gated enrichment), collects their text
+     * in order, and writes the combined transcript. Resolves with the combined
+     * transcript when it was produced (the enrichment's input), else null.
+     *
+     * Cancel semantics: cancelling any take — the running one or a waiting one —
+     * cancels every other take of this rebuild (and so the enrichment, which
+     * depends on the last take), since the all-or-nothing write makes the rest
+     * wasted work. A take that completes without text doesn't stop the others,
+     * so the user still sees every take's outcome before the rebuild declines to
+     * overwrite. Cancelling the enrichment row never touches the takes.
+     */
+    private async transcribeTakesAndWrite(
+        note: TFile,
+        takes: TFile[],
+        mode: TranscribeMode,
+        enrichGate: Promise<string | null>
+    ): Promise<string | null> {
         const label = this.meetingNoteLabel(note);
         const segments: string[] = [];
         let allText = true;
+        if (this.taskQueue.snapshot().running) {
+            new Notice(t().notices.transcribeQueued(label));
+        }
+        const labels = takeLabels(label, takes.length, t().statusBar.takeLabel);
+        const results = enqueueRebuildTakes(
+            this.taskQueue,
+            takes.map((take, i) => ({ id: take.path, label: labels[i] ?? label, take })),
+            (take, takeLabel, signal) =>
+                this.transcribeTakeToText(take, takeLabel, mode, signal)
+        );
+        const lastTake = takes[takes.length - 1];
+        if (
+            lastTake &&
+            this.settings.enableEnrichment &&
+            this.settings.enrichOnTranscribe
+        ) {
+            // Visible as waiting from the start; dependsOn the last take so a
+            // cancelled rebuild drops it, and gated on the write (the queue would
+            // otherwise start it before the combined transcript lands).
+            void this.enqueueEnrichTask(note, {
+                dependsOn: lastTake.path,
+                gate: enrichGate,
+                quiet: true,
+            });
+        }
         try {
-            for (const take of takes) {
-                if (this.taskQueue.snapshot().running) {
-                    new Notice(t().notices.transcribeQueued(label));
-                }
-                const outcome: { value: TranscribeTakeResult | null } = {
-                    value: null,
-                };
-                await this.taskQueue.enqueue({
-                    id: take.path,
-                    label,
-                    kind: "transcribe",
-                    run: async (signal) => {
-                        outcome.value = await this.transcribeTakeToText(
-                            take,
-                            label,
-                            mode,
-                            signal
-                        );
-                    },
-                });
-                const res = outcome.value;
+            // Results are awaited in take order (the takes also run in that
+            // order), so per-take notices still appear as each one finishes.
+            for (const result of results) {
+                const res: TranscribeTakeResult | null = await result;
                 if (res?.kind === "text") {
                     segments.push(res.text);
                     continue;
@@ -6499,7 +6552,7 @@ export default class SystemRecordingPlugin extends Plugin {
                     error: e instanceof Error ? e.message : String(e),
                 });
             }
-            return;
+            return null;
         }
         if (!allText || segments.length === 0) {
             // Some take didn't come back as clean text: don't overwrite the
@@ -6509,7 +6562,7 @@ export default class SystemRecordingPlugin extends Plugin {
             );
             new Notice(t().notices.retranscribeIncomplete);
             if (!this.recorder.isRecording) this.clearActionStatus();
-            return;
+            return null;
         }
         const combined = segments.join(TRANSCRIPT_SEGMENT_SEPARATOR);
         if (this.settings.insertTranscript) {
@@ -6521,11 +6574,8 @@ export default class SystemRecordingPlugin extends Plugin {
         }
         this.agendaEvents.emit("changed", undefined);
         this.refreshNoteIssuesBlocks();
-        if (this.settings.enableEnrichment && this.settings.enrichOnTranscribe) {
-            // The rebuild already ran through the queue; enqueue enrichment as its
-            // own visible/cancellable task with the freshly combined transcript.
-            void this.enqueueEnrichTask(note, { transcriptOverride: combined, quiet: true });
-        }
+        // Opens the enrichment gate (enqueued up front) with the fresh transcript.
+        return combined;
     }
 
     /** A friendly name for a recording in the queue UI: its meeting note's title, else the file basename. */
@@ -7664,6 +7714,12 @@ export default class SystemRecordingPlugin extends Plugin {
             dependsOn?: string;
             transcriptOverride?: string;
             resolveTranscript?: () => string | undefined;
+            /**
+             * Wait for this before enriching (the multi-take rebuild's write):
+             * its value is the transcript to enrich; null means the producer
+             * didn't write, so the task finishes quietly without enriching.
+             */
+            gate?: Promise<string | null>;
             quiet?: boolean;
         }
     ): Promise<void> {
@@ -7679,8 +7735,14 @@ export default class SystemRecordingPlugin extends Plugin {
             kind: "enrich",
             dependsOn: opts.dependsOn,
             run: async (signal) => {
+                let gated: string | undefined;
+                if (opts.gate) {
+                    const value = await awaitGate(opts.gate, signal);
+                    if (value === null) return;
+                    gated = value;
+                }
                 const transcript =
-                    opts.transcriptOverride ?? opts.resolveTranscript?.();
+                    opts.transcriptOverride ?? gated ?? opts.resolveTranscript?.();
                 await this.runEnrich(note, transcript, signal, opts.quiet ?? false);
             },
         });
