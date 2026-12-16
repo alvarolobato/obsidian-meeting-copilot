@@ -185,6 +185,9 @@ export const en = {
 		queuedCount: (name: string, n: number) => `${name}… (+${n} queued)`,
 		/** Appended to the running progress line when jobs wait behind it. */
 		queuedSuffix: (n: number) => ` (+${n} queued)`,
+		/** Queue label for one take of a multi-take re-transcribe ("take 1/3"). */
+		takeLabel: (name: string, index: number, total: number) =>
+			`${name} · take ${index}/${total}`,
 		queuePopoverTitle: "Background tasks",
 		queueMore: (n: number) => `+${n} more`,
 		transcribingCount: (n: number) => `transcribing ${n}`,
