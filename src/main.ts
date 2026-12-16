@@ -284,8 +284,7 @@ import {
 } from "./transcribe/queue";
 import {
     awaitGate,
-    createGate,
-    enqueueRebuildTakes,
+    runTakeRebuild,
     takeLabels,
 } from "./transcribe/takeRebuild";
 import { MeetingDetector } from "./detect/meetingDetector";
@@ -5540,20 +5539,29 @@ export default class SystemRecordingPlugin extends Plugin {
         return recordingLinkTargets(fm?.["recording"]).length;
     }
 
-    /** Resolves a note's linked recording(s) to TFiles, in chronological order. */
-    private resolveRecordingTakes(note: TFile): TFile[] {
+    /** Resolves a note's linked recording(s) to TFiles (each file once), in chronological order. */
+    private resolveRecordingTakes(note: TFile): {
+        takes: TFile[];
+        resolvedLinks: number;
+    } {
         const fm = this.app.metadataCache.getFileCache(note)?.frontmatter as
             | Record<string, unknown>
             | undefined;
         const out: TFile[] = [];
+        // `resolvedLinks` counts every link that resolved (to compare against
+        // the link count, so a missing file is still caught), while `takes`
+        // holds each file once: two links to the same recording are one take.
+        let resolvedLinks = 0;
         for (const link of recordingLinkTargets(fm?.["recording"])) {
             const dest = this.app.metadataCache.getFirstLinkpathDest(
                 link,
                 note.path
             );
-            if (dest instanceof TFile) out.push(dest);
+            if (!(dest instanceof TFile)) continue;
+            resolvedLinks++;
+            if (!out.some((f) => f.path === dest.path)) out.push(dest);
         }
-        return out;
+        return { takes: out, resolvedLinks };
     }
 
     /**
@@ -6433,11 +6441,16 @@ export default class SystemRecordingPlugin extends Plugin {
      * linked takes, so an unresolvable link is caught as a missing file instead
      * of silently dropped.
      *
-     * The enrichment (when enrich-on-transcribe is on) is enqueued with the
-     * takes, so it's visible as waiting from the start, but gated on
-     * `enrichGate`: it only runs once the combined transcript is written, and
-     * quietly drops itself when the rebuild doesn't write (the `finally` opens
-     * the gate with null on every other exit, so it can never hold the queue).
+     * Cancel semantics: cancelling any take — the running one or a waiting one —
+     * cancels every other take of this rebuild (and so the pending enrichment),
+     * since the all-or-nothing write makes the rest wasted work. A take that
+     * completes without text doesn't stop the others, so the user still sees
+     * every take's outcome before the rebuild declines to overwrite.
+     *
+     * The enrichment (when enrich-on-transcribe is on) is visible as waiting
+     * from the start but only runs once the combined transcript is written, and
+     * drops quietly when the rebuild doesn't write; cancelling its row never
+     * touches the takes. See {@link runTakeRebuild}.
      */
     private async rebuildTranscriptFromTakes(
         note: TFile,
@@ -6449,11 +6462,11 @@ export default class SystemRecordingPlugin extends Plugin {
             new Notice(t().notices.transcribeNoEndpoint);
             return;
         }
-        const takes = this.resolveRecordingTakes(note);
+        const { takes, resolvedLinks } = this.resolveRecordingTakes(note);
         // A linked take whose audio can't be resolved means we can't reproduce
         // the full transcript — abort rather than replace it with a rebuild that
         // silently omits the missing take.
-        if (takes.length !== expectedTakes) {
+        if (resolvedLinks !== expectedTakes) {
             new Notice(t().notices.retranscribeIncomplete);
             if (!this.recorder.isRecording) this.clearActionStatus();
             return;
@@ -6465,37 +6478,6 @@ export default class SystemRecordingPlugin extends Plugin {
             new Notice(t().notices.transcribeInProgress);
             return;
         }
-        const enrichGate = createGate<string>();
-        try {
-            enrichGate.open(
-                await this.transcribeTakesAndWrite(note, takes, mode, enrichGate.promise)
-            );
-        } finally {
-            // Any exit that didn't write (incomplete, cancelled, a throw) drops
-            // the pending enrichment quietly instead of leaving it waiting.
-            enrichGate.open(null);
-        }
-    }
-
-    /**
-     * The body of {@link rebuildTranscriptFromTakes} once its preconditions
-     * pass: enqueues the takes (and the gated enrichment), collects their text
-     * in order, and writes the combined transcript. Resolves with the combined
-     * transcript when it was produced (the enrichment's input), else null.
-     *
-     * Cancel semantics: cancelling any take — the running one or a waiting one —
-     * cancels every other take of this rebuild (and so the enrichment, which
-     * depends on the last take), since the all-or-nothing write makes the rest
-     * wasted work. A take that completes without text doesn't stop the others,
-     * so the user still sees every take's outcome before the rebuild declines to
-     * overwrite. Cancelling the enrichment row never touches the takes.
-     */
-    private async transcribeTakesAndWrite(
-        note: TFile,
-        takes: TFile[],
-        mode: TranscribeMode,
-        enrichGate: Promise<string | null>
-    ): Promise<string | null> {
         const label = this.meetingNoteLabel(note);
         const segments: string[] = [];
         let allText = true;
@@ -6503,35 +6485,21 @@ export default class SystemRecordingPlugin extends Plugin {
             new Notice(t().notices.transcribeQueued(label));
         }
         const labels = takeLabels(label, takes.length, t().statusBar.takeLabel);
-        const results = enqueueRebuildTakes(
-            this.taskQueue,
-            takes.map((take, i) => ({ id: take.path, label: labels[i] ?? label, take })),
-            (take, takeLabel, signal) =>
-                this.transcribeTakeToText(take, takeLabel, mode, signal)
-        );
-        const lastTake = takes[takes.length - 1];
-        if (
-            lastTake &&
-            this.settings.enableEnrichment &&
-            this.settings.enrichOnTranscribe
-        ) {
-            // Visible as waiting from the start; dependsOn the last take so a
-            // cancelled rebuild drops it, and gated on the write (the queue would
-            // otherwise start it before the combined transcript lands).
-            void this.enqueueEnrichTask(note, {
-                dependsOn: lastTake.path,
-                gate: enrichGate,
-                quiet: true,
-            });
-        }
-        try {
-            // Results are awaited in take order (the takes also run in that
-            // order), so per-take notices still appear as each one finishes.
-            for (const result of results) {
-                const res: TranscribeTakeResult | null = await result;
+        await runTakeRebuild<TFile, TranscribeTakeResult | null>({
+            queue: this.taskQueue,
+            takes: takes.map((take, i) => ({
+                id: take.path,
+                label: labels[i] ?? label,
+                take,
+            })),
+            transcribe: (take, takeLabel, signal) =>
+                this.transcribeTakeToText(take, takeLabel, mode, signal),
+            // Results arrive in take order (the takes also run in that order),
+            // so per-take notices still appear as each one finishes.
+            onResult: (res) => {
                 if (res?.kind === "text") {
                     segments.push(res.text);
-                    continue;
+                    return;
                 }
                 // Any non-text outcome (empty/partial/error) means we can't
                 // produce the complete transcript this run — remember that and
@@ -6543,39 +6511,59 @@ export default class SystemRecordingPlugin extends Plugin {
                 else if (res?.kind === "error")
                     new Notice(t().notices.transcribeError(res.message));
                 else new Notice(t().notices.transcribeEmpty);
-            }
-        } catch (e) {
-            // Cancellation (or an unexpected queue failure) mid-rebuild: leave
-            // the existing transcript untouched rather than write a partial one.
-            if (!(e instanceof TaskCancelledError)) {
-                mcLog("transcribe", "transcript rebuild failed", {
-                    error: e instanceof Error ? e.message : String(e),
-                });
-            }
-            return null;
-        }
-        if (!allText || segments.length === 0) {
-            // Some take didn't come back as clean text: don't overwrite the
-            // existing (complete) transcript with a shorter rebuild.
-            console.warn(
-                "[Meeting Copilot][transcribe] rebuild incomplete; note left unchanged"
-            );
-            new Notice(t().notices.retranscribeIncomplete);
-            if (!this.recorder.isRecording) this.clearActionStatus();
-            return null;
-        }
-        const combined = segments.join(TRANSCRIPT_SEGMENT_SEPARATOR);
-        if (this.settings.insertTranscript) {
-            await insertTranscript(this.app, note, combined, { append: false });
-            new Notice(t().notices.transcriptAdded(note.basename));
-            this.setActionStatus(t().statusBar.transcriptAdded, "success");
-        } else if (!this.recorder.isRecording) {
-            this.hideStatusBar();
-        }
-        this.agendaEvents.emit("changed", undefined);
-        this.refreshNoteIssuesBlocks();
-        // Opens the enrichment gate (enqueued up front) with the fresh transcript.
-        return combined;
+            },
+            onAbort: (e) => {
+                // Cancellation (or an unexpected queue failure) mid-rebuild:
+                // leave the existing transcript untouched rather than write a
+                // partial one.
+                if (!(e instanceof TaskCancelledError)) {
+                    mcLog("transcribe", "transcript rebuild failed", {
+                        error: e instanceof Error ? e.message : String(e),
+                    });
+                }
+            },
+            finish: () => {
+                if (!allText || segments.length === 0) {
+                    // Some take didn't come back as clean text: don't overwrite
+                    // the existing (complete) transcript with a shorter rebuild.
+                    console.warn(
+                        "[Meeting Copilot][transcribe] rebuild incomplete; note left unchanged"
+                    );
+                    new Notice(t().notices.retranscribeIncomplete);
+                    if (!this.recorder.isRecording) this.clearActionStatus();
+                    return null;
+                }
+                return segments.join(TRANSCRIPT_SEGMENT_SEPARATOR);
+            },
+            write: async (combined) => {
+                if (this.settings.insertTranscript) {
+                    await insertTranscript(this.app, note, combined, { append: false });
+                    new Notice(t().notices.transcriptAdded(note.basename));
+                    this.setActionStatus(t().statusBar.transcriptAdded, "success");
+                } else if (!this.recorder.isRecording) {
+                    this.hideStatusBar();
+                }
+                this.agendaEvents.emit("changed", undefined);
+                this.refreshNoteIssuesBlocks();
+            },
+            enrich:
+                this.settings.enableEnrichment && this.settings.enrichOnTranscribe
+                    ? {
+                          taskId: this.enrichTaskId(note.path),
+                          enqueueGated: (dependsOn, gate) =>
+                              void this.enqueueEnrichTask(note, {
+                                  dependsOn,
+                                  gate,
+                                  quiet: true,
+                              }),
+                          enqueueAfter: (transcript) =>
+                              void this.enqueueEnrichTask(note, {
+                                  transcriptOverride: transcript,
+                                  quiet: true,
+                              }),
+                      }
+                    : undefined,
+        });
     }
 
     /** A friendly name for a recording in the queue UI: its meeting note's title, else the file basename. */

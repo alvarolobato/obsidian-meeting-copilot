@@ -1,6 +1,12 @@
 import { describe, it, expect } from "vitest";
 import { TaskCancelledError, TaskQueue, type QueueSnapshot } from "./queue";
-import { awaitGate, createGate, enqueueRebuildTakes, takeLabels } from "./takeRebuild";
+import {
+	awaitGate,
+	createGate,
+	enqueueRebuildTakes,
+	runTakeRebuild,
+	takeLabels,
+} from "./takeRebuild";
 
 function deferred<T = void>(): {
 	promise: Promise<T>;
@@ -171,110 +177,237 @@ describe("enqueueRebuildTakes", () => {
 	});
 });
 
-describe("rebuild enrichment gate", () => {
-	/** Mirrors main.ts: an enrich task that dependsOn the last take and awaits the gate. */
-	function enqueueGatedEnrich(
-		q: TaskQueue,
-		lastTake: string,
-		gate: Promise<string | null>,
-		enriched: string[]
-	): Promise<void> {
-		return q.enqueue({
-			id: "enrich:note.md",
-			label: "Standup",
-			kind: "enrich",
-			dependsOn: lastTake,
-			run: async (signal) => {
-				const value = await awaitGate(gate, signal);
-				if (value === null) return;
-				enriched.push(value);
-			},
-		});
-	}
-
-	it("shows the enrichment waiting from the start and runs it only after the write", async () => {
+describe("enqueueRebuildTakes duplicates", () => {
+	it("throws on a repeated take id before enqueuing anything", () => {
 		const q = new TaskQueue();
-		const c = controllableRun();
-		const gate = createGate<string>();
-		const enriched: string[] = [];
-		const results = enqueueRebuildTakes(q, takes(2), c.run);
-		const enrichDone = enqueueGatedEnrich(q, "rec-2.m4a", gate.promise, enriched);
-		await flush();
-
-		expect(q.snapshot().waiting.map((w) => w.kind)).toEqual(["transcribe", "enrich"]);
-
-		c.pending.get("rec-1.m4a")!.resolve("one");
-		await flush();
-		c.pending.get("rec-2.m4a")!.resolve("two");
-		await flush();
-		// The queue has already started the enrich task, but it's parked on the
-		// gate until the rebuild has written the note.
-		expect(q.snapshot().running?.kind).toBe("enrich");
-		expect(enriched).toEqual([]);
-
-		const texts = await Promise.all(results);
-		gate.open(texts.join("\n"));
-		await enrichDone;
-		expect(enriched).toEqual(["one\ntwo"]);
-	});
-
-	it("drops quietly when the rebuild doesn't write", async () => {
-		const q = new TaskQueue();
-		const gate = createGate<string>();
-		const enriched: string[] = [];
-		const results = enqueueRebuildTakes(q, takes(2), async () => ({ kind: "error" }));
-		const enrichDone = enqueueGatedEnrich(q, "rec-2.m4a", gate.promise, enriched);
-		await Promise.all(results);
-		gate.open(null);
-		await expect(enrichDone).resolves.toBeUndefined();
-		expect(enriched).toEqual([]);
+		const t = takes(1)[0]!;
+		expect(() => enqueueRebuildTakes(q, [t, t], async () => "x")).toThrow(/Duplicate take/);
 		expect(q.snapshot()).toEqual({ running: null, waiting: [] });
 	});
 
-	it("is dropped when a take is cancelled", async () => {
+	it("rejects (not undefined) when a take dedupes onto someone else's task", async () => {
+		const q = new TaskQueue();
+		const other = deferred();
+		const otherDone = q.enqueue({
+			id: "rec-1.m4a",
+			label: "Other",
+			kind: "transcribe",
+			run: () => other.promise,
+		});
+		const [result] = enqueueRebuildTakes(q, takes(1), async () => "mine");
+		other.resolve();
+		await otherDone;
+		await expect(result).rejects.toThrow(/did not run/);
+	});
+});
+
+describe("runTakeRebuild", () => {
+	type Res = { kind: "text"; text: string } | { kind: "empty" };
+
+	/**
+	 * Drives runTakeRebuild the way main.ts does: text results are collected,
+	 * any non-text result makes finish() return null, and the enrich hooks
+	 * enqueue a real queue task whose run awaits the gate (mirroring
+	 * enqueueEnrichTask's gated run).
+	 */
+	function harness(
+		q: TaskQueue,
+		n: number,
+		transcribe: (take: string, label: string, signal: AbortSignal) => Promise<Res>,
+		opts: { write?: (combined: string) => Promise<void>; enrich?: boolean } = {}
+	) {
+		const log: string[] = [];
+		const enrichRuns: (Promise<void> | undefined)[] = [];
+		const enriched: string[] = [];
+		const segments: string[] = [];
+		let allText = true;
+		const enrichTask = (
+			dependsOn: string | undefined,
+			transcript: (signal: AbortSignal) => Promise<string | null>
+		) => {
+			const p = q.enqueue({
+				id: "enrich:note.md",
+				label: "Standup",
+				kind: "enrich",
+				dependsOn,
+				run: async (signal) => {
+					const value = await transcript(signal);
+					if (value === null) {
+						log.push("enrich:dropped");
+						return;
+					}
+					enriched.push(value);
+					log.push("enrich:ran");
+				},
+			});
+			p.catch(() => {});
+			enrichRuns.push(p);
+		};
+		const done = runTakeRebuild<string, Res>({
+			queue: q,
+			takes: takes(n),
+			transcribe,
+			onResult: (res, i) => {
+				log.push(`result:${i}`);
+				if (res.kind === "text") segments.push(res.text);
+				else allText = false;
+			},
+			onAbort: (e) => log.push(`abort:${e instanceof TaskCancelledError ? "cancelled" : "error"}`),
+			finish: () => (allText && segments.length > 0 ? segments.join("\n") : null),
+			write:
+				opts.write ??
+				(async (combined) => {
+					log.push(`write:${combined}`);
+				}),
+			enrich:
+				opts.enrich === false
+					? undefined
+					: {
+							taskId: "enrich:note.md",
+							enqueueGated: (dependsOn, gate) => {
+								log.push("enrich:gated");
+								enrichTask(dependsOn, (signal) => awaitGate(gate, signal));
+							},
+							enqueueAfter: (transcript) => {
+								log.push("enrich:after");
+								enrichTask(undefined, async () => transcript);
+							},
+						},
+		});
+		return { done, log, enrichRuns, enriched };
+	}
+
+	const text = (t: string): Res => ({ kind: "text", text: t });
+
+	it("shows the enrichment waiting from the start and enriches only after the write", async () => {
 		const q = new TaskQueue();
 		const c = controllableRun();
-		const gate = createGate<string>();
-		const enriched: string[] = [];
-		void enqueueRebuildTakes(q, takes(2), c.run);
-		const enrichDone = enqueueGatedEnrich(q, "rec-2.m4a", gate.promise, enriched);
+		const h = harness(q, 2, async (take, label, signal) => text(await c.run(take, label, signal)));
 		await flush();
 
-		q.cancel("rec-1.m4a");
-		await expect(enrichDone).rejects.toBeInstanceOf(TaskCancelledError);
-		expect(enriched).toEqual([]);
+		expect(q.snapshot().waiting.map((w) => [w.kind, w.label])).toEqual([
+			["transcribe", "Standup · take 2/2"],
+			["enrich", "Standup"],
+		]);
+		c.pending.get("rec-1.m4a")!.resolve("one");
+		await flush();
+		c.pending.get("rec-2.m4a")!.resolve("two");
+
+		expect(await h.done).toBe("one\ntwo");
+		await h.enrichRuns[0];
+		expect(h.log).toEqual([
+			"enrich:gated",
+			"result:0",
+			"result:1",
+			"write:one\ntwo",
+			"enrich:ran",
+		]);
+		expect(h.enriched).toEqual(["one\ntwo"]);
 	});
 
-	it("cancelling the enrichment row leaves the takes running", async () => {
+	it("drops the enrichment quietly when the rebuild is incomplete", async () => {
+		const q = new TaskQueue();
+		const h = harness(q, 2, async (take) =>
+			take === "rec-1.m4a" ? { kind: "empty" } : text("two")
+		);
+		expect(await h.done).toBeNull();
+		await expect(h.enrichRuns[0]).resolves.toBeUndefined();
+		expect(h.log).toEqual(["enrich:gated", "result:0", "result:1", "enrich:dropped"]);
+		expect(q.snapshot()).toEqual({ running: null, waiting: [] });
+	});
+
+	it("opens the gate with null when the write throws, so the queue isn't held", async () => {
+		const q = new TaskQueue();
+		const h = harness(q, 2, async (take) => text(take), {
+			write: () => Promise.reject(new Error("disk full")),
+		});
+		await expect(h.done).rejects.toThrow("disk full");
+		await expect(h.enrichRuns[0]).resolves.toBeUndefined();
+		expect(h.log).toContain("enrich:dropped");
+		expect(h.enriched).toEqual([]);
+		expect(q.snapshot()).toEqual({ running: null, waiting: [] });
+	});
+
+	it("stops at a cancelled take: no further results, no write, enrichment dropped", async () => {
 		const q = new TaskQueue();
 		const c = controllableRun();
-		const gate = createGate<string>();
-		const results = enqueueRebuildTakes(q, takes(2), c.run);
-		const enrichDone = enqueueGatedEnrich(q, "rec-2.m4a", gate.promise, []);
+		const h = harness(q, 3, async (take, label, signal) => text(await c.run(take, label, signal)));
+		await flush();
+
+		q.cancel("rec-2.m4a");
+		expect(await h.done).toBeNull();
+		await expect(h.enrichRuns[0]).rejects.toBeInstanceOf(TaskCancelledError);
+		expect(h.log).toEqual(["enrich:gated", "abort:cancelled"]);
+		expect(c.started).toEqual(["rec-1.m4a"]);
+		expect(q.snapshot()).toEqual({ running: null, waiting: [] });
+	});
+
+	it("enqueues the enrichment after the write when one is already queued for the note", async () => {
+		const q = new TaskQueue();
+		const blocker = deferred();
+		// An earlier enrich for the same note is still running.
+		const earlier = q.enqueue({
+			id: "enrich:note.md",
+			label: "Standup",
+			kind: "enrich",
+			run: () => blocker.promise,
+		});
+		await flush();
+		const h = harness(q, 2, async (take) => text(take));
+		await flush();
+		// No gated task: it would have deduped onto the earlier one.
+		expect(h.log).not.toContain("enrich:gated");
+
+		blocker.resolve();
+		await earlier;
+		expect(await h.done).toBe("rec-1.m4a\nrec-2.m4a");
+		await h.enrichRuns[0];
+		expect(h.log).toEqual([
+			"result:0",
+			"result:1",
+			"write:rec-1.m4a\nrec-2.m4a",
+			"enrich:after",
+			"enrich:ran",
+		]);
+		expect(h.enriched).toEqual(["rec-1.m4a\nrec-2.m4a"]);
+	});
+
+	it("cancelling the enrichment row leaves the takes running and still writes", async () => {
+		const q = new TaskQueue();
+		const c = controllableRun();
+		const h = harness(q, 2, async (take, label, signal) => text(await c.run(take, label, signal)));
 		await flush();
 
 		q.cancel("enrich:note.md");
-		await expect(enrichDone).rejects.toBeInstanceOf(TaskCancelledError);
+		await expect(h.enrichRuns[0]).rejects.toBeInstanceOf(TaskCancelledError);
 		expect(q.snapshot().running?.id).toBe("rec-1.m4a");
 
 		c.pending.get("rec-1.m4a")!.resolve("one");
 		await flush();
 		c.pending.get("rec-2.m4a")!.resolve("two");
-		expect(await Promise.all(results)).toEqual(["one", "two"]);
+		expect(await h.done).toBe("one\ntwo");
+		expect(h.enriched).toEqual([]);
 	});
 
-	it("a cancel while parked on the gate frees the queue", async () => {
+	it("skips enrichment entirely when not requested", async () => {
 		const q = new TaskQueue();
-		const gate = createGate<string>();
-		const results = enqueueRebuildTakes(q, takes(1), async () => "one");
-		const enrichDone = enqueueGatedEnrich(q, "rec-1.m4a", gate.promise, []);
-		await Promise.all(results);
+		const h = harness(q, 2, async (take) => text(take), { enrich: false });
+		expect(await h.done).toBe("rec-1.m4a\nrec-2.m4a");
+		expect(h.enrichRuns).toEqual([]);
+	});
+
+	it("a cancel while the enrichment is parked on the gate frees the queue", async () => {
+		const q = new TaskQueue();
+		const writing = deferred();
+		const h = harness(q, 1, async () => text("one"), { write: () => writing.promise });
 		await flush();
 		expect(q.snapshot().running?.kind).toBe("enrich");
 
 		q.cancel("enrich:note.md");
-		await expect(enrichDone).rejects.toBeInstanceOf(TaskCancelledError);
+		await expect(h.enrichRuns[0]).rejects.toBeInstanceOf(TaskCancelledError);
 		expect(q.snapshot().running).toBeNull();
+		writing.resolve();
+		expect(await h.done).toBe("one");
 	});
 });
 
