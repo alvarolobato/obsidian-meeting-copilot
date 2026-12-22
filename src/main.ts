@@ -6398,9 +6398,14 @@ export default class SystemRecordingPlugin extends Plugin {
                 remote?: TranscribeConfig
             ): Promise<string> => {
                 if (!plan.themOnly) return transcribeAudio(source, b, signal, onProgress);
+                // Re-check at call time (not the pre-VAD `remoteGateOk`): a
+                // settings change during the VAD decode must not gate a backend
+                // built with, e.g., dictionary correction now on.
                 const gateOk =
                     b.id === "whisper-cpp" ||
-                    (remote ? remoteThemOnlyGateUsable(remote) : remoteGateOk);
+                    remoteThemOnlyGateUsable(
+                        remote ?? this.buildTranscribeConfig("primary")
+                    );
                 return transcribeThemOnly(
                     source,
                     b,
