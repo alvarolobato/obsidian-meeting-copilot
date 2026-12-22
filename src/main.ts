@@ -215,7 +215,11 @@ import {
 } from "./transcribe/micPolicy";
 import { preferWindows, pregateSources, type SpeechWindows } from "./transcribe/diarize";
 import { computeSpeechWindows, computeThemSpeechWindows } from "./transcribe/vadWindows";
-import { resolveThemOnlyGate, type ThemOnlyGate } from "./transcribe/themOnly";
+import {
+    remoteThemOnlyGateUsable,
+    resolveThemOnlyGate,
+    type ThemOnlyGate,
+} from "./transcribe/themOnly";
 import { parseDictionary } from "./transcribe/dictionary";
 import type { TranscriptionModel } from "./transcribe/vendor/ApiSettings";
 import {
@@ -6365,22 +6369,46 @@ export default class SystemRecordingPlugin extends Plugin {
                     mode,
                 });
             }
-            // Silence-gate the them-only pass like the diarized `them` stream:
-            // computed once, before the backend is built, so the local→remote
-            // and endpoint fallbacks below reuse the same windows.
-            const themGate = plan.themOnly
-                ? await this.themOnlyGate(recording)
-                : undefined;
-            // The single non-diarized pass (and every fallback): the them-only
-            // pass is gated, the mixed pass is unchanged.
-            const transcribeSingle = (b: TranscriptionBackend): Promise<string> =>
-                plan.themOnly
-                    ? transcribeThemOnly(source, b, themGate, signal, onProgress)
-                    : transcribeAudio(source, b, signal, onProgress);
             const wantDiarized = plan.diarize;
             // Whether the *intended* backend is local, sampled before building it
             // so a provisioning failure (model/helper download) can fall back too.
             const useLocal = this.settings.transcriptionBackend === "local";
+            // Silence-gate the them-only pass like the diarized `them` stream.
+            // Computed once, before the backend is built, so the local→remote
+            // fallback reuses the same windows — and only when some backend
+            // this run can use it losslessly (see remoteThemOnlyGateUsable), so
+            // an ungated remote pass doesn't pay for a VAD decode it ignores.
+            const remoteGateOk = remoteThemOnlyGateUsable(
+                this.buildTranscribeConfig("primary")
+            );
+            const themGate =
+                plan.themOnly && (useLocal || remoteGateOk)
+                    ? await this.themOnlyGate(recording)
+                    : undefined;
+            if (plan.themOnly && !themGate) {
+                mcLog("transcribe", "ignore-mic: them pass ungated", {
+                    recording: recording.path,
+                    reason: "remote engine can't gate losslessly",
+                });
+            }
+            // The single non-diarized pass (and every fallback): the them-only
+            // pass is gated where usable, the mixed pass is unchanged.
+            const transcribeSingle = (
+                b: TranscriptionBackend,
+                remote?: TranscribeConfig
+            ): Promise<string> => {
+                if (!plan.themOnly) return transcribeAudio(source, b, signal, onProgress);
+                const gateOk =
+                    b.id === "whisper-cpp" ||
+                    (remote ? remoteThemOnlyGateUsable(remote) : remoteGateOk);
+                return transcribeThemOnly(
+                    source,
+                    b,
+                    gateOk ? themGate : undefined,
+                    signal,
+                    onProgress
+                );
+            };
             let diarized: boolean;
             let rawText: string;
             try {
@@ -6414,11 +6442,9 @@ export default class SystemRecordingPlugin extends Plugin {
                     which: "primary" | "fallback"
                 ): Promise<string> => {
                     onProgress(0);
-                    const remote = new OpenAICompatibleBackend(
-                        this.app,
-                        this.buildTranscribeConfig(which)
-                    );
-                    return transcribeSingle(remote);
+                    const config = this.buildTranscribeConfig(which);
+                    const remote = new OpenAICompatibleBackend(this.app, config);
+                    return transcribeSingle(remote, config);
                 };
 
                 const tryEndpointFallback = async (

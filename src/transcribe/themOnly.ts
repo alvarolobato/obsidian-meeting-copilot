@@ -17,6 +17,7 @@ import {
 	type SpeechWindows,
 } from "./diarize";
 import { parseSpeechWindows, sidecarPathsFor } from "./sidecar";
+import { isTimestampCapableFamily, type SttApiType } from "./sttModel";
 
 /** How the them-only pass is gated. */
 export interface ThemOnlyGate {
@@ -81,4 +82,34 @@ export function themOnlyGate(
 		windows: windows && windows.length > 0 ? windows : undefined,
 		source: pregateSources(vad, rms).them,
 	};
+}
+
+/** The remote engine settings that decide whether gating is lossless. */
+export interface RemoteGateConfig {
+	/** Engine family actually used (`whisper-1-ts` only once probe-confirmed). */
+	model: string;
+	dictionaryCorrectionEnabled: boolean;
+	postProcessingEnabled: boolean;
+}
+
+/**
+ * Whether a REMOTE them-only pass may be gated without losing anything.
+ * Gating rebuilds the transcript from timestamped segments (or, pre-gated,
+ * from non-contiguous chunks), so it needs:
+ *   - the timestamped Whisper family: the engine requests segments only there,
+ *     and its chunk merge assumes contiguous, overlapping chunks — a
+ *     non-timestamp engine (e.g. gpt-4o-transcribe) would merge text across
+ *     silence gaps;
+ *   - dictionary correction and GPT post-processing off: the vendored engine
+ *     applies both to its merged text only, never to segments or pre-gated
+ *     chunks, so gating would silently drop them.
+ * Otherwise the pass stays ungated, exactly as before. The local whisper.cpp
+ * backend always returns segments and has neither feature, so it always gates.
+ */
+export function remoteThemOnlyGateUsable(cfg: RemoteGateConfig): boolean {
+	return (
+		isTimestampCapableFamily(cfg.model as SttApiType) &&
+		!cfg.dictionaryCorrectionEnabled &&
+		!cfg.postProcessingEnabled
+	);
 }

@@ -3,7 +3,12 @@ import { TFile } from "obsidian";
 import { transcribeThemOnly } from "./TranscriptionService";
 import { runJobsSequentially, type JobResult, type TranscribeRequest, type TranscriptionBackend } from "./backend";
 import { renderSingleStream, type DiarSegment } from "./diarize";
-import { resolveThemOnlyGate, themOnlyGate, type ThemOnlyGateDeps } from "./themOnly";
+import {
+	remoteThemOnlyGateUsable,
+	resolveThemOnlyGate,
+	themOnlyGate,
+	type ThemOnlyGateDeps,
+} from "./themOnly";
 import { initializeTranslations } from "./vendor/i18n/index";
 import en from "./vendor/i18n/translations/en";
 import ja from "./vendor/i18n/translations/ja";
@@ -264,5 +269,23 @@ describe("renderSingleStream", () => {
 		expect(renderSingleStream([seg("Same words here.", 0, 3), seg("Same words here.", 1, 3.5)])).toBe(
 			"Same words here."
 		);
+	});
+});
+
+describe("remoteThemOnlyGateUsable", () => {
+	const base = { model: "whisper-1-ts", dictionaryCorrectionEnabled: false, postProcessingEnabled: false };
+
+	it("gates a probe-confirmed timestamped Whisper engine", () => {
+		expect(remoteThemOnlyGateUsable(base)).toBe(true);
+	});
+
+	it("stays ungated for engines without segment timestamps", () => {
+		expect(remoteThemOnlyGateUsable({ ...base, model: "whisper-1" })).toBe(false);
+		expect(remoteThemOnlyGateUsable({ ...base, model: "gpt-4o-transcribe" })).toBe(false);
+	});
+
+	it("stays ungated when dictionary correction or post-processing would be lost", () => {
+		expect(remoteThemOnlyGateUsable({ ...base, dictionaryCorrectionEnabled: true })).toBe(false);
+		expect(remoteThemOnlyGateUsable({ ...base, postProcessingEnabled: true })).toBe(false);
 	});
 });
