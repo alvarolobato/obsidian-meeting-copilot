@@ -34,6 +34,10 @@ export interface AgendaViewHost {
 	fetchMeetings(fromMs: number, toMs: number): Promise<AgendaMeeting[]>;
 	isRecordingThis(meeting: AgendaMeeting): boolean;
 	isStoppingThis(meeting: AgendaMeeting): boolean;
+	/** True when the meeting's note has "Ignore my microphone" on. */
+	isIgnoringMic?(meeting: AgendaMeeting): boolean;
+	/** Flip the meeting note's "Ignore my microphone" flag. */
+	onToggleIgnoreMic?(meeting: AgendaMeeting): void;
 	onOpenOrCreate(meeting: AgendaMeeting): void;
 	onCreateAndRecord(meeting: AgendaMeeting): void;
 	onCreateNote(meeting: AgendaMeeting): void;
@@ -448,6 +452,12 @@ export class MeetingAgendaView extends ItemView {
 			},
 			isRecordingThis: (m) => this.host.isRecordingThis(m),
 			isStoppingThis: (m) => this.host.isStoppingThis(m),
+			isIgnoringMic: this.host.isIgnoringMic
+				? (m) => this.host.isIgnoringMic!(m)
+				: undefined,
+			onToggleIgnoreMic: this.host.onToggleIgnoreMic
+				? (m) => this.host.onToggleIgnoreMic!(m)
+				: undefined,
 		};
 	}
 

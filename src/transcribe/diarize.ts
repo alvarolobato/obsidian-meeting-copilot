@@ -396,3 +396,40 @@ export function mergeDiarized(me: DiarSegment[], them: DiarSegment[], windows?: 
 		.map((line) => `${SPEAKERS[line.speaker].label}: ${line.text}`)
 		.join("\n");
 }
+
+/**
+ * Silence (seconds) between two kept segments that starts a new line in a
+ * single-stream transcript. A real pause between turns, well above the gaps
+ * inside a sentence, so lines read like paragraphs.
+ */
+const SINGLE_STREAM_LINE_GAP_SECONDS = 3;
+
+/**
+ * Render ONE stream's timestamped segments as a plain (unlabelled) transcript,
+ * with exactly the per-segment silence/hallucination filtering the diarized
+ * merge applies to that stream (see `prepareStream`: repetition collapse,
+ * confidence + stock-phrase filters, decoder-loop and chunk-overlap de-dup,
+ * speech-window gate) and the same line-level clean-up afterwards. Used by the
+ * "Ignore my microphone" pass, which transcribes the `.them` track alone and so
+ * has no speaker to label. Segments separated by a pause of at least
+ * {@link SINGLE_STREAM_LINE_GAP_SECONDS} go on separate lines; an empty or
+ * all-hallucination stream yields "".
+ */
+export function renderSingleStream(segments: DiarSegment[], windows?: Array<[number, number]>): string {
+	const kept = prepareStream(segments, windows);
+	const lines: string[] = [];
+	let lastEnd: number | undefined;
+	for (const seg of kept) {
+		const last = lines.length - 1;
+		if (last >= 0 && lastEnd !== undefined && seg.start - lastEnd < SINGLE_STREAM_LINE_GAP_SECONDS) {
+			lines[last] += " " + seg.text;
+		} else {
+			lines.push(seg.text);
+		}
+		lastEnd = lastEnd === undefined ? seg.end : Math.max(lastEnd, seg.end);
+	}
+	return lines
+		.map((line) => collapseRepetitions(line))
+		.filter((line) => line.length > 0 && !isHallucinationPhrase(line))
+		.join("\n");
+}

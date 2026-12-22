@@ -6,6 +6,7 @@ import {
 import { PathUtils } from "./vendor/utils/PathUtils";
 import {
 	mergeDiarized,
+	renderSingleStream,
 	type DiarSegment,
 	type PregateSource,
 	type PregateSources,
@@ -13,6 +14,7 @@ import {
 } from "./diarize";
 import { stripHallucinatedLines } from "./hallucination";
 import { isDiarizationCancelled } from "./cancellation";
+import type { ThemOnlyGate } from "./themOnly";
 import type {
 	JobResult,
 	TranscribeJob,
@@ -73,6 +75,45 @@ export async function transcribeAudio(
 		throw new Error("Transcription backend returned no result for the audio");
 	}
 	return result.text;
+}
+
+/**
+ * The "Ignore my microphone" pass: transcribes the `.them` track alone,
+ * silence-gated exactly like the diarized path's `them` stream.
+ *
+ * With usable speech windows the job is the diarized `them` job (pre-gated to
+ * the windows per their source — remote upload trimming, local lead-in trim —
+ * or a full pass when the good detector heard nothing), and its segments go
+ * through the same per-segment silence/hallucination filtering as the diarized
+ * merge, rendered as plain unlabelled lines. Without windows (no VAD speech and
+ * no speech.json) it is the plain ungated pass, never a dropped take. An
+ * endpoint that returns no segments (no timestamp support — this mode doesn't
+ * require it) yields its pre-gated text as-is; the caller's line-level
+ * hallucination strip still applies to that.
+ */
+export async function transcribeThemOnly(
+	themFile: TFile,
+	backend: TranscriptionBackend,
+	gate: ThemOnlyGate | undefined,
+	signal?: AbortSignal,
+	onProgress?: (percent: number) => void
+): Promise<string> {
+	const windows = gate?.windows;
+	if (!gate || !windows || windows.length === 0) {
+		return transcribeAudio(themFile, backend, signal, onProgress);
+	}
+	const results = await backend.transcribe({
+		jobs: [streamJob("them", themFile, windows, gate.source)],
+		signal,
+		onProgress,
+	});
+	const them = results.find((r) => r.id === "them");
+	if (!them) {
+		throw new Error("Transcription backend returned no result for the audio");
+	}
+	const segments = segmentsOf(them);
+	if (segments.length === 0) return them.text;
+	return renderSingleStream(segments, windows);
 }
 
 export interface DiarizedResult {

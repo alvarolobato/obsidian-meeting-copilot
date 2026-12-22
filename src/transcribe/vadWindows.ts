@@ -120,9 +120,12 @@ export function exceedsVadDurationLimit(
 	meDurationSeconds: number | null,
 	themDurationSeconds: number | null
 ): boolean {
-	const tooLong = (d: number | null): boolean =>
-		d === null || d > MAX_VAD_DURATION_SECONDS;
-	return tooLong(meDurationSeconds) || tooLong(themDurationSeconds);
+	return streamTooLongForVad(meDurationSeconds) || streamTooLongForVad(themDurationSeconds);
+}
+
+/** Single-stream form of {@link exceedsVadDurationLimit} (unknown = too long). */
+export function streamTooLongForVad(durationSeconds: number | null): boolean {
+	return durationSeconds === null || durationSeconds > MAX_VAD_DURATION_SECONDS;
 }
 
 /** Downmix an AudioBuffer to a single Float32 channel. */
@@ -256,6 +259,44 @@ export async function computeSpeechWindows(
 			`[Meeting Copilot][vad] local VAD windows: me=${me.length}, them=${them.length}`
 		);
 		return { me, them };
+	} catch (error) {
+		console.debug(
+			"[Meeting Copilot][vad] local VAD unavailable; falling back to recorder RMS windows",
+			error
+		);
+		return undefined;
+	}
+}
+
+/**
+ * Local WebRTC-VAD speech windows for the system-audio (`.them`) track ALONE —
+ * the "Ignore my microphone" pass. Deliberately takes no mic file: in that mode
+ * the `.me` sidecar may be all zeros (a muted meeting app writes silence) or
+ * just a duplicate of the room audio, so it is never probed, decoded or VAD'd.
+ * Same contract as {@link computeSpeechWindows}: undefined (never throws) when
+ * VAD can't run, so the caller falls back to the recorder's speech.json.
+ */
+export async function computeThemSpeechWindows(
+	app: App,
+	themFile: TFile
+): Promise<Array<[number, number]> | undefined> {
+	try {
+		if (!(await fvadWasmAvailable(app))) {
+			console.debug(
+				"[Meeting Copilot][vad] fvad.wasm not found; using recorder RMS windows"
+			);
+			return undefined;
+		}
+		const duration = await probeDurationSeconds(app, themFile);
+		if (streamTooLongForVad(duration)) {
+			console.debug(
+				`[Meeting Copilot][vad] them stream too long for local VAD (them=${duration ?? "unknown"}s, limit=${MAX_VAD_DURATION_SECONDS}s); using recorder RMS windows`
+			);
+			return undefined;
+		}
+		const them = await windowsForFile(app, themFile);
+		console.debug(`[Meeting Copilot][vad] local VAD windows (them only): them=${them.length}`);
+		return them;
 	} catch (error) {
 		console.debug(
 			"[Meeting Copilot][vad] local VAD unavailable; falling back to recorder RMS windows",

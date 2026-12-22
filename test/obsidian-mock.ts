@@ -135,3 +135,47 @@ export function requestUrl(
 }
 
 export const Platform = { isDesktop: true, isMacOS: true };
+
+/** Minimal Menu/MenuItem recorder for menu-building tests. */
+export class MenuItem {
+	title = "";
+	icon: string | null = null;
+	checked: boolean | null = null;
+	disabled = false;
+	click: (() => void) | null = null;
+	setTitle(title: string): this {
+		this.title = title;
+		return this;
+	}
+	setIcon(icon: string | null): this {
+		this.icon = icon;
+		return this;
+	}
+	setChecked(checked: boolean | null): this {
+		this.checked = checked;
+		return this;
+	}
+	setDisabled(disabled: boolean): this {
+		this.disabled = disabled;
+		return this;
+	}
+	onClick(cb: () => void): this {
+		this.click = cb;
+		return this;
+	}
+}
+
+export class Menu {
+	items: MenuItem[] = [];
+	addItem(cb: (item: MenuItem) => unknown): this {
+		const item = new MenuItem();
+		cb(item);
+		this.items.push(item);
+		return this;
+	}
+	addSeparator(): this {
+		return this;
+	}
+}
+
+export function setIcon(_el: unknown, _icon: string): void {}
