@@ -189,6 +189,7 @@ import {
     shouldInvalidateProbe,
     transcribeAudio,
     transcribeDiarized,
+    transcribeThemOnly,
     type TranscribeConfig,
 } from "./transcribe/TranscriptionService";
 import { OpenAICompatibleBackend } from "./transcribe/OpenAICompatibleBackend";
@@ -213,7 +214,8 @@ import {
     toggleIgnoreMicInFrontmatter,
 } from "./transcribe/micPolicy";
 import { preferWindows, pregateSources, type SpeechWindows } from "./transcribe/diarize";
-import { computeSpeechWindows } from "./transcribe/vadWindows";
+import { computeSpeechWindows, computeThemSpeechWindows } from "./transcribe/vadWindows";
+import { resolveThemOnlyGate, type ThemOnlyGate } from "./transcribe/themOnly";
 import { parseDictionary } from "./transcribe/dictionary";
 import type { TranscriptionModel } from "./transcribe/vendor/ApiSettings";
 import {
@@ -6037,6 +6039,32 @@ export default class SystemRecordingPlugin extends Plugin {
     }
 
     /**
+     * Speech windows for the "Ignore my microphone" pass, from the `.them`
+     * track and the `them` side of speech.json only — the `.me` sidecar is
+     * never read (it may be zeros under a muted meeting app, or duplicate the
+     * room audio). Same sources and preference as {@link tryDiarizedTranscribe}.
+     */
+    private async themOnlyGate(recording: TFile): Promise<ThemOnlyGate> {
+        const gate = await resolveThemOnlyGate(recording.path, {
+            ensureVad: () => this.ensureFvadWasmBestEffort(),
+            vadWindows: async (path) => {
+                const file = await this.resolveExistingFile(path);
+                return file ? computeThemSpeechWindows(this.app, file) : undefined;
+            },
+            readText: async (path) => {
+                const file = await this.resolveExistingFile(path);
+                return file ? this.app.vault.read(file) : null;
+            },
+        });
+        mcLog("transcribe", "ignore-mic: them gate", {
+            recording: recording.path,
+            windows: gate.windows?.length ?? 0,
+            source: gate.source,
+        });
+        return gate;
+    }
+
+    /**
      * Whether the take's owning meeting note has "Ignore my microphone" on.
      * Reads the note's text (not just the metadata cache) so a toggle made a
      * moment ago is honored by the very next transcription, then falls back to
@@ -6337,6 +6365,18 @@ export default class SystemRecordingPlugin extends Plugin {
                     mode,
                 });
             }
+            // Silence-gate the them-only pass like the diarized `them` stream:
+            // computed once, before the backend is built, so the local→remote
+            // and endpoint fallbacks below reuse the same windows.
+            const themGate = plan.themOnly
+                ? await this.themOnlyGate(recording)
+                : undefined;
+            // The single non-diarized pass (and every fallback): the them-only
+            // pass is gated, the mixed pass is unchanged.
+            const transcribeSingle = (b: TranscriptionBackend): Promise<string> =>
+                plan.themOnly
+                    ? transcribeThemOnly(source, b, themGate, signal, onProgress)
+                    : transcribeAudio(source, b, signal, onProgress);
             const wantDiarized = plan.diarize;
             // Whether the *intended* backend is local, sampled before building it
             // so a provisioning failure (model/helper download) can fall back too.
@@ -6356,9 +6396,7 @@ export default class SystemRecordingPlugin extends Plugin {
                       )
                     : null;
                 diarized = diarizedText !== null;
-                rawText =
-                    diarizedText ??
-                    (await transcribeAudio(source, backend, signal, onProgress));
+                rawText = diarizedText ?? (await transcribeSingle(backend));
             } catch (e) {
                 // On-device transcription can fail hard (model/helper missing, a
                 // decode error, an OOM). When the user opted into "fall back to
@@ -6380,12 +6418,7 @@ export default class SystemRecordingPlugin extends Plugin {
                         this.app,
                         this.buildTranscribeConfig(which)
                     );
-                    return transcribeAudio(
-                        source,
-                        remote,
-                        signal,
-                        onProgress
-                    );
+                    return transcribeSingle(remote);
                 };
 
                 const tryEndpointFallback = async (
@@ -6456,7 +6489,9 @@ export default class SystemRecordingPlugin extends Plugin {
             // segment before merging. The mixed path has no segment seam, so a
             // silent recording can come back as nothing but a stock YouTube-outro
             // phrase; strip those whole lines so it's treated as empty rather
-            // than written out as a bogus note/title.
+            // than written out as a bogus note/title. (A gated them-only pass
+            // already filtered per segment; this is a no-op on its output and
+            // still covers its ungated / no-timestamps fallbacks.)
             const text = diarized ? rawText : stripHallucinatedLines(rawText);
 
             const trimmed = text.trim();
