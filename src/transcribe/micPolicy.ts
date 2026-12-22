@@ -224,15 +224,25 @@ export type EmptyTakeAction = "discard" | "keep" | "keep-ignore-mic";
  * on EITHER stream. With "Ignore my microphone" on, an empty `.them`-only
  * transcript says nothing about the mic, so speech on `.me` keeps the audio
  * (and the notice explains the flag caused the empty transcript).
+ *
+ * A them-only take with NO speech.json (`hasSpeech: null`) is also kept: the
+ * mic was never transcribed, so nothing says it was silent, and discarding
+ * would trash the `.me` sidecar — making the opt-out irreversible. A normal
+ * take without speech.json keeps today's behavior (its empty transcript
+ * covered every stream, so it is taken at face value).
  */
 export function emptyTakeAction(input: {
 	fresh: boolean;
 	discardEnabled: boolean;
 	themOnly: boolean;
-	/** speech.json found speech on me or them (unknown/unreadable = true). */
-	hasSpeech: boolean;
+	/**
+	 * speech.json found speech on me or them (unreadable/unparsable = true);
+	 * null when there is no speech.json at all.
+	 */
+	hasSpeech: boolean | null;
 }): EmptyTakeAction {
-	if (input.fresh && input.discardEnabled && !input.hasSpeech) return "discard";
+	const silent = input.themOnly ? input.hasSpeech === false : input.hasSpeech !== true;
+	if (input.fresh && input.discardEnabled && silent) return "discard";
 	return input.themOnly ? "keep-ignore-mic" : "keep";
 }
 

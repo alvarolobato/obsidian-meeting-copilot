@@ -201,8 +201,12 @@ describe("emptyTakeAction", () => {
 		expect(emptyTakeAction({ ...base, fresh: false })).toBe("keep-ignore-mic");
 		expect(emptyTakeAction({ ...base, discardEnabled: false })).toBe("keep-ignore-mic");
 	});
+	it("keeps a fresh them-only take when there is no speech.json (mic unknown)", () => {
+		expect(emptyTakeAction({ ...base, hasSpeech: null })).toBe("keep-ignore-mic");
+	});
 	it("flag off keeps the old behavior", () => {
 		expect(emptyTakeAction({ ...base, themOnly: false })).toBe("discard");
+		expect(emptyTakeAction({ ...base, themOnly: false, hasSpeech: null })).toBe("discard");
 		expect(emptyTakeAction({ ...base, themOnly: false, hasSpeech: true })).toBe("keep");
 	});
 });
